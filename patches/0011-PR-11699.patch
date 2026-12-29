@@ -1,0 +1,60 @@
+From 78cb931e712e6125058b331721a7041a51def8f6 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Tue, 29 Dec 2026 03:53:35 +0100
+Subject: [PATCH 11/17] PR #11699
+
+---
+ engine/src/nemochonk/ncx/ncx_dmtp.inc        | 4 ++--
+ engine/src/nemochonk/ncx/ncx_main.cu         | 2 +-
+ engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh | 6 +++---
+ 3 files changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/engine/src/nemochonk/ncx/ncx_dmtp.inc b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+index 9cad15b..2841f9c 100644
+--- a/engine/src/nemochonk/ncx/ncx_dmtp.inc
++++ b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+@@ -222,8 +222,8 @@ bool Engine::load_dmtp(const std::string& path) {
+         } else if (pack.is_gguf) {
+             // Tekken v15 vocabulary ids are frequency-ordered (0..999 control, 1000+ BPE by rank):
+             // 0..32767 provides the exact top-32K base draft vocabulary for GGUF models.
+-            m.ids32k.resize(32768);
+-            for (int32_t i = 0; i < 32768; ++i) m.ids32k[(size_t)i] = i;
++            m.ids32k.resize((size_t)Mtp::PROXY_BASE);
++            for (int32_t i = 0; i < Mtp::PROXY_BASE; ++i) m.ids32k[(size_t)i] = i;
+         } else {
+             std::fprintf(stderr, "trunk pack has no draft32k_ids_i32\n");
+             return false;
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index 1dd09ae..29e1d92 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -1656,7 +1656,7 @@ struct Engine {
+         ncx::MtpRingMeta* d_ring_meta = nullptr;
+         ncx::MtpRingMeta* h_ring_meta = nullptr;
+         // 2-Bit Unshrunk Proxy Draft Head (32,768 base + 512 dynamic context = 33,280 rows, ~30.5 MiB L2-resident)
+-        static constexpr int PROXY_BASE = 32768;
++        static constexpr int PROXY_BASE = 65536;
+         static constexpr int PROXY_CTX = 512;
+         static constexpr int PROXY_PROMPT = 384;
+         static constexpr int PROXY_ROWS = PROXY_BASE + PROXY_CTX;  // 33280
+diff --git a/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh b/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh
+index 1dbfd3b..8ccc7a3 100644
+--- a/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh
++++ b/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh
+@@ -821,10 +821,10 @@ __global__ void __launch_bounds__(512) k_mtp_proxy_rescore(
+     __shared__ int32_t s_best_row;
+ 
+     // Each lane holds up to 10 strided candidates from the warp's stripe (1040*4 / 512 = 8.125 -> <= 9 per lane)
+-    float lv[10];
+-    int32_t lr[10];
++    float lv[18];
++    int32_t lr[18];
+     int nloc = 0;
+-    for (int idx = tid; idx < total_cands && nloc < 10; idx += 512) {
++    for (int idx = tid; idx < total_cands && nloc < 18; idx += 512) {
+         lv[nloc] = cand_val[idx];
+         lr[nloc] = cand_row[idx];
+         ++nloc;
+-- 
+2.56.1.windows.2
+

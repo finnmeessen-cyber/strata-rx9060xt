@@ -1,0 +1,45 @@
+From 2ac4df629c13152da0fae471504bf23f9d56a3c2 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Tue, 29 Dec 2026 03:38:36 +0100
+Subject: [PATCH 06/17] local: NCX_EXPERT_PRIOR
+
+---
+ engine/src/nemochonk/ncx/ncx_pack.cpp | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/engine/src/nemochonk/ncx/ncx_pack.cpp b/engine/src/nemochonk/ncx/ncx_pack.cpp
+index 7dddba4..d0d9ff2 100644
+--- a/engine/src/nemochonk/ncx/ncx_pack.cpp
++++ b/engine/src/nemochonk/ncx/ncx_pack.cpp
+@@ -791,6 +791,28 @@ bool Pack::open_gguf(std::string& err) {
+             }
+         }
+         used_strata_prior = true;
++        // local: start with the experts this user's own requests needed (file written by NCX_EXPERT_STATS), 10 % of the shipped prior is kept
++        if (const char* own = std::getenv("NCX_EXPERT_PRIOR")) {
++            const size_t E = (size_t)n_experts;
++            std::vector<double> uses(experts.size(), 0.0), sum(experts.size() / E, 0.0);
++            if (std::FILE* f = std::fopen(own, "r")) {
++                int slot = 0, e = 0;
++                unsigned n = 0, w = 0;
++                while (std::fscanf(f, "%d %d %u %u", &slot, &e, &n, &w) == 4)
++                    if (slot >= 0 && (size_t)slot < sum.size() && e >= 0 && (size_t)e < E) { uses[(size_t)slot * E + (size_t)e] = n; sum[(size_t)slot] += n; }
++                std::fclose(f);
++            }
++            int used = 0;
++            for (size_t l = 0; l < sum.size(); ++l) {
++                if (sum[l] < 10000.0) continue;  // too little seen: keep the shipped values
++                ++used;
++                for (size_t e = 0; e < E; ++e) {
++                    Expert& x = experts[l * E + e];
++                    x.p_hit = (float)(0.1 * x.p_hit + 0.9 * uses[l * E + e] / sum[l]);
++                }
++            }
++            std::fprintf(stderr, "[ncx] own expert prior: %d of %zu layers from %s\n", used, sum.size(), own);
++        }
+     }
+     std::fprintf(stderr, "[ncx] GGUF opened: %d blocks (%zu MoE x %d experts = %.2f GiB packed experts, routing prior: %s)\n",
+                  n_blocks, moe_ids.size(), n_experts, sec_len[4] / 1073741824.0,
+-- 
+2.56.1.windows.2
+

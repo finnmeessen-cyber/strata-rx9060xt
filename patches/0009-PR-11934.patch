@@ -1,0 +1,293 @@
+From 9e0c37f776c2b686558c50aa657f1535cb03dea9 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Tue, 29 Dec 2026 03:53:33 +0100
+Subject: [PATCH 09/17] PR #11934
+
+---
+ engine/src/nemochonk/nc_kernels.cu       | 30 +++++++++++++++--
+ engine/src/nemochonk/nc_kernels.cuh      |  3 +-
+ engine/src/nemochonk/ncx/ncx_hip_iq.cuh  |  9 ++++--
+ engine/src/nemochonk/ncx/ncx_kernels.cu  | 21 +++++++++---
+ engine/src/nemochonk/ncx/ncx_kernels.hpp |  5 +--
+ engine/src/nemochonk/ncx/ncx_main.cu     | 41 +++++++++++++++---------
+ 6 files changed, 81 insertions(+), 28 deletions(-)
+
+diff --git a/engine/src/nemochonk/nc_kernels.cu b/engine/src/nemochonk/nc_kernels.cu
+index 1a35e54..553b33d 100644
+--- a/engine/src/nemochonk/nc_kernels.cu
++++ b/engine/src/nemochonk/nc_kernels.cu
+@@ -231,7 +231,9 @@ __global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
+                                        __nv_bfloat16* __restrict__ out,
+                                        int H, float eps, bool prebaked,
+                                        uint8_t* __restrict__ out_act_q8,
+-                                       size_t col_bytes, size_t dsz) {
++                                       size_t col_bytes, size_t dsz,
++                                       int8_t* __restrict__ out_xq,
++                                       float* __restrict__ out_xsc) {
+     const int t = blockIdx.x;
+     const int tid = threadIdx.x; // 0..255
+     const int H4 = H >> 2;       // 768 for Nano, 1408 for Flash
+@@ -304,6 +306,25 @@ __global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
+                 float2 y23 = nc_bf162_to_f32x2_dev(ob.y);
+                 d_store_q8_block_8x4(y01.x, y01.y, y23.x, y23.y, i >> 3, i & 7,
+                                      out_act_q8 + (size_t)t * col_bytes, H, dsz);
++            } else if (out_xq != nullptr) {
++                float2 y01 = nc_bf162_to_f32x2_dev(ob.x);
++                float2 y23 = nc_bf162_to_f32x2_dev(ob.y);
++                float m4 = fmaxf(fmaxf(fabsf(y01.x), fabsf(y01.y)), fmaxf(fabsf(y23.x), fabsf(y23.y)));
++                m4 = fmaxf(m4, __shfl_xor_sync(0xffffffffu, m4, 4));
++                m4 = fmaxf(m4, __shfl_xor_sync(0xffffffffu, m4, 2));
++                m4 = fmaxf(m4, __shfl_xor_sync(0xffffffffu, m4, 1));
++                const float sc = (m4 > 0.0f) ? (m4 * (1.0f / 127.0f)) : 0.0f;
++                const float inv = (m4 > 0.0f) ? (127.0f / m4) : 0.0f;
++                const int q0 = max(-127, min(127, __float2int_rn(y01.x * inv)));
++                const int q1 = max(-127, min(127, __float2int_rn(y01.y * inv)));
++                const int q2 = max(-127, min(127, __float2int_rn(y23.x * inv)));
++                const int q3 = max(-127, min(127, __float2int_rn(y23.y * inv)));
++                const uint32_t pk = (static_cast<uint32_t>(q0 & 0xFF)) |
++                                    (static_cast<uint32_t>(q1 & 0xFF) << 8) |
++                                    (static_cast<uint32_t>(q2 & 0xFF) << 16) |
++                                    (static_cast<uint32_t>(q3 & 0xFF) << 24);
++                reinterpret_cast<uint32_t*>(out_xq + (size_t)t * H)[i] = pk;
++                if ((i & 7) == 0) out_xsc[(size_t)t * (H >> 5) + (i >> 3)] = sc;
+             }
+         }
+     }
+@@ -358,14 +379,17 @@ __global__ void k_wide_read_rmsnorm(const float* __restrict__ streams,
+ void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param,
+                           const __nv_bfloat16* norm_w, __nv_bfloat16* out,
+                           int T, int H, int R, float eps, cudaStream_t stream, bool prebaked,
+-                          uint8_t* out_act_q8) {
++                          uint8_t* out_act_q8, int8_t* out_xq, float* out_xsc) {
+     if (R == 3 && (H & 3) == 0 && H <= 6144) {
+         const bool fuse_q8 = (out_act_q8 != nullptr && T <= 6 && (H & 127) == 0);
++        const bool fuse_xq = (!fuse_q8 && out_xq != nullptr && out_xsc != nullptr && T <= 8 && (H & 31) == 0);
+         ncpdl::launch(k_wide_read_rmsnorm_v4, dim3(T), dim3(256), 0, stream,
+             streams, d_read_param, norm_w, out, H, eps, prebaked,
+             fuse_q8 ? out_act_q8 : nullptr,
+             fuse_q8 ? nc_act_img_col_bytes(H) : 0,
+-            fuse_q8 ? nc_act_img_dsz(H) : 0);
++            fuse_q8 ? nc_act_img_dsz(H) : 0,
++            fuse_xq ? out_xq : nullptr,
++            fuse_xq ? out_xsc : nullptr);
+     } else {
+         k_wide_read_rmsnorm<<<T, 256, 0, stream>>>(streams, d_read_param, norm_w, out, H, R, eps, prebaked);
+         if (out_act_q8 != nullptr && T <= 6) nc_quant_bf16_to_act_img(out, out_act_q8, T, H, stream);
+diff --git a/engine/src/nemochonk/nc_kernels.cuh b/engine/src/nemochonk/nc_kernels.cuh
+index 72aaf38..9922da9 100644
+--- a/engine/src/nemochonk/nc_kernels.cuh
++++ b/engine/src/nemochonk/nc_kernels.cuh
+@@ -43,7 +43,8 @@ void nc_embed_to_wide_streams(const __nv_bfloat16* emb_rows, float* streams,
+ void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param,
+                           const __nv_bfloat16* norm_w, __nv_bfloat16* out,
+                           int T, int H, int R, float eps, cudaStream_t stream,
+-                          bool prebaked = false, uint8_t* out_act_q8 = nullptr);
++                          bool prebaked = false, uint8_t* out_act_q8 = nullptr,
++                          int8_t* out_xq = nullptr, float* out_xsc = nullptr);
+ 
+ void nc_wide_write(float* streams, const __nv_bfloat16* update,
+                    const __nv_bfloat16* extra_update,
+diff --git a/engine/src/nemochonk/ncx/ncx_hip_iq.cuh b/engine/src/nemochonk/ncx/ncx_hip_iq.cuh
+index fd63c6b..da4c9d1 100644
+--- a/engine/src/nemochonk/ncx/ncx_hip_iq.cuh
++++ b/engine/src/nemochonk/ncx/ncx_hip_iq.cuh
+@@ -463,6 +463,11 @@ struct HipActBuf {
+ };
+ static HipActBuf g_act_buf;
+ 
++inline void get_act_buf_ptrs(int8_t** xq, float** xsc) {
++    if (xq) *xq = g_act_buf.xq;
++    if (xsc) *xsc = g_act_buf.xsc;
++}
++
+ inline void init_act_buf() {
+     (void)g_act_buf.ensure();
+     if (std::getenv("NCX_W2_ZERO_STAT") && std::atoi(std::getenv("NCX_W2_ZERO_STAT")) != 0 && !g_act_buf.w2_zstat) {
+@@ -797,11 +802,11 @@ __global__ void __launch_bounds__(256) k_gemv_bf16_pair_hip(
+ inline void launch_gdp_in_iq6_hip(
+     const int codes[4], const uint8_t* const raws[4], const int ns[4],
+     const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
+-    const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st) {
++    const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st, bool x_prequant = false) {
+     const int ld_y = ns[0] + ns[1] + ns[2] + ns[3] + n_decay + n_beta;
+     static const bool preq_on = !std::getenv("NCX_HIP_PREQ") || std::atoi(std::getenv("NCX_HIP_PREQ")) != 0;
+     const bool preq = preq_on && K <= 3072 && M <= 8 && g_act_buf.xq && g_act_buf.xsc;
+-    if (preq) k_quant_x_hip<false><<<M * (K >> 8), 32, 0, st>>>(x, M, K, 0.0f, g_act_buf.xq, g_act_buf.xsc);
++    if (preq && !x_prequant) k_quant_x_hip<false><<<M * (K >> 8), 32, 0, st>>>(x, M, K, 0.0f, g_act_buf.xq, g_act_buf.xsc);
+     const int offs[4] = {0, ns[0], ns[0] + ns[1], ns[0] + ns[1] + ns[2]};
+     const bool aligned16 = ((ns[0] | ns[1] | ns[2] | ns[3]) & 15) == 0;
+     if (preq && aligned16) {
+diff --git a/engine/src/nemochonk/ncx/ncx_kernels.cu b/engine/src/nemochonk/ncx/ncx_kernels.cu
+index 6f68fa4..512c0a0 100644
+--- a/engine/src/nemochonk/ncx/ncx_kernels.cu
++++ b/engine/src/nemochonk/ncx/ncx_kernels.cu
+@@ -2309,15 +2309,25 @@ __global__ void k_gemv_iq(int code, const uint8_t* __restrict__ raw, const __nv_
+     }
+ }
+ 
++void hip_act_buf_ptrs(int8_t** xq, float** xsc) {
++#if defined(STRATA_USE_HIP)
++    hipiq::get_act_buf_ptrs(xq, xsc);
++#else
++    if (xq) *xq = nullptr;
++    if (xsc) *xsc = nullptr;
++#endif
++}
++
+ void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K,
+-                         bool act, float cs, __nv_bfloat16* y, cudaStream_t st) {
++                         bool act, float cs, __nv_bfloat16* y, cudaStream_t st, bool x_prequant) {
+ #if defined(STRATA_USE_HIP)
+     static const int hip_iq_on = std::getenv("NCX_HIP_IQ") ? std::atoi(std::getenv("NCX_HIP_IQ")) : 1;
+     if (hip_iq_on) {
+-        if (act ? hipiq::launch_gemv_iq_hip<true, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st)
+-                : hipiq::launch_gemv_iq_hip<false, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st)) return;
++        if (act ? hipiq::launch_gemv_iq_hip<true, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st, 0, 0, x_prequant)
++                : hipiq::launch_gemv_iq_hip<false, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st, 0, 0, x_prequant)) return;
+     }
+ #else
++    (void)x_prequant;
+     static const int iq_fp32 = std::getenv("NCX_IQ_FP32") ? std::atoi(std::getenv("NCX_IQ_FP32")) : 0;
+     if (!iq_fp32 && M >= 1 && M <= 8 && K <= 12288 && (K & 255) == 0) {
+         iqtrunk::launch_gemv_iq_q8_impl<__nv_bfloat16>(code, raw, x, M, N, K, act, cs, y, st);
+@@ -2344,10 +2354,11 @@ void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, in
+ 
+ void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],
+                        const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
+-                       const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st) {
++                       const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st, bool x_prequant) {
+ #if defined(STRATA_USE_HIP)
+-    hipiq::launch_gdp_in_iq6_hip(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st);
++    hipiq::launch_gdp_in_iq6_hip(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st, x_prequant);
+ #else
++    (void)x_prequant;
+     iqtrunk::launch_gdp_in_iq6_impl(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st);
+ #endif
+ }
+diff --git a/engine/src/nemochonk/ncx/ncx_kernels.hpp b/engine/src/nemochonk/ncx/ncx_kernels.hpp
+index 8ce61c4..b79d90b 100644
+--- a/engine/src/nemochonk/ncx/ncx_kernels.hpp
++++ b/engine/src/nemochonk/ncx/ncx_kernels.hpp
+@@ -268,11 +268,12 @@ int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, i
+ bool launch_repack_iq_to_r4(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st);
+ void launch_decode_iq_h(int code, const uint8_t* src, int rows, int cols, __half* out, cudaStream_t st);
+ #endif
+-void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, bool act, float cs, __nv_bfloat16* y, cudaStream_t st);
++void hip_act_buf_ptrs(int8_t** xq, float** xsc);
++void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, bool act, float cs, __nv_bfloat16* y, cudaStream_t st, bool x_prequant = false);
+ void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, float* y, cudaStream_t st);
+ void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],
+                        const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
+-                       const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st);
++                       const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st, bool x_prequant = false);
+ void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1, int n1,
+                         const __nv_bfloat16* a2, int n2, const __nv_bfloat16* a3, int n3,
+                         const __nv_bfloat16* a4, int n4, const __nv_bfloat16* a5, int n5,
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index 1b44448..1dd09ae 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -1269,10 +1269,10 @@ struct Engine {
+         return true;
+     }
+     // y[M,N] (bf16) = W x[M,K]
+-    void qlin(const QLin& w, const bf16* x, int M, bf16* y) {
++    void qlin(const QLin& w, const bf16* x, int M, bf16* y, bool x_prequant = false) {
+         if (w.bf) { bf16_linear(x, w.bf, y, M, w.N, w.K); return; }
+         if (w.is_iq()) {
+-            if (M <= 8) { ncx::launch_gemv_iq_bf16(w.code, w.raw, x, M, w.N, w.K, false, CLAMP, y, st); return; }
++            if (M <= 8) { ncx::launch_gemv_iq_bf16(w.code, w.raw, x, M, w.N, w.K, false, CLAMP, y, st, x_prequant); return; }
+             if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)w.N * w.K));
+             if (trunk_f16(w, x, M, y, nullptr, d_wscratch)) return;
+             ncx::launch_decode_bf16(w.code, w.raw, w.N, w.K, false, nullptr, d_wscratch, st);
+@@ -1716,8 +1716,8 @@ struct Engine {
+     int pick_victim_heat(const std::vector<char>& protect, uint32_t need);
+     void enqueue_async_promos(Layer& l, const std::vector<int>& candidates, std::vector<char>& protect);
+     void forward(const int* ids, int T);
+-    void run_gdp(Layer& l, int T, bool skip_wo = false);  // skip_wo: stop before the output projection (the caller fuses it with the residual write)
+-    void run_dsa(Dsa& d, int p0, int T, bool skip_wo = false);
++    void run_gdp(Layer& l, int T, bool skip_wo = false, bool x_prequant = false);  // skip_wo: stop before the output projection (the caller fuses it with the residual write)
++    void run_dsa(Dsa& d, int p0, int T, bool skip_wo = false, bool x_prequant = false);
+     void logits(int row0, int n);
+     void reset();
+ };
+@@ -4925,7 +4925,7 @@ void Engine::reset() {
+     }
+ }
+ 
+-void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
++void Engine::run_gdp(Layer& l, int T, bool skip_wo, bool x_prequant) {
+     Gdp& g = l.gdp;
+     pmark("g_pre");
+     auto run_in = [&](bf16* dst) {
+@@ -4936,7 +4936,7 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
+                 const int codes[4] = {g.w_in_parts[0].code, g.w_in_parts[1].code, g.w_in_parts[2].code, g.w_in_parts[3].code};
+                 const uint8_t* raws[4] = {g.w_in_parts[0].raw, g.w_in_parts[1].raw, g.w_in_parts[2].raw, g.w_in_parts[3].raw};
+                 const int ns[4] = {DQ, DK, DV, DG};
+-                ncx::launch_gdp_in_iq6(codes, raws, ns, g.w_in_parts[4].bf, DD, g.w_in_parts[5].bf, DB, d_normed, T, H, dst, st);
++                ncx::launch_gdp_in_iq6(codes, raws, ns, g.w_in_parts[4].bf, DD, g.w_in_parts[5].bf, DB, d_normed, T, H, dst, st, x_prequant);
+             } else
+             if (T == 1) {
+                 qlin(g.w_in_parts[0], d_normed, 1, dst);
+@@ -5044,8 +5044,8 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
+     qlin(g.wo, d_gdp_onorm, T, d_mixer);
+ }
+ 
+-void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
+-    qlin(d.wq, d_normed, T, d_dsa_q);
++void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo, bool x_prequant) {
++    qlin(d.wq, d_normed, T, d_dsa_q, x_prequant);
+     bf16_linear(d_normed, d.wk, d_dsa_k, T, ATT_HD, H);
+     bf16_linear(d_normed, d.wv, d_dsa_v, T, ATT_HD, H);
+     bf16_linear(d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H);
+@@ -5149,11 +5149,20 @@ void Engine::forward(const int* ids, int T) {
+     bool rd_wait = false;
+     bool normed_ready = false;
+     bool ffn_in_ready = false;
++    int8_t* hip_xq = nullptr;
++    float* hip_xsc = nullptr;
++#if defined(STRATA_USE_HIP)
++    static const bool hip_fuse_preq_env = !std::getenv("NCX_HIP_FUSE_PREQ") || std::atoi(std::getenv("NCX_HIP_FUSE_PREQ")) != 0;
++    if (hip_fuse_preq_env && T <= 8 && H <= 3072 && pack.is_gguf && !sub_cb && !use_wstep) {
++        ncx::hip_act_buf_ptrs(&hip_xq, &hip_xsc);
++    }
++#endif
+     auto mixer_body = [&](Layer& l, bool fuse_ffn_read) {
+         if ((dbgp & 4) && l.mixer == 1) return;
+-        if (!normed_ready) nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, T, H, R, EPS, st, pack.is_gguf, nullptr);
+-        if (l.mixer == 1) run_gdp(l, T, true);
+-        else run_dsa(l.dsa, pos, T, true);
++        const bool fpq = (!normed_ready && hip_xq != nullptr && hip_xsc != nullptr);
++        if (!normed_ready) nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, T, H, R, EPS, st, pack.is_gguf, nullptr, fpq ? hip_xq : nullptr, fpq ? hip_xsc : nullptr);
++        if (l.mixer == 1) run_gdp(l, T, true, fpq);
++        else run_dsa(l.dsa, pos, T, true, fpq);
+         if (rd_wait) CK(cudaStreamWaitEvent(st, ev_rd, 0));  // the routed branch has finished reading the streams
+         const QLin& wo = (l.mixer == 1) ? l.gdp.wo : l.dsa.wo;
+         bf16* m_in = (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o);
+@@ -5398,8 +5407,9 @@ void Engine::forward(const int* ids, int T) {
+         else if (l.mixer) mixer_body(l, fuse_mix_ffn);
+         hts(2);
+         if (l.ffn == 1) {
+-            if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
+-            qlin(l.d_w1, d_ffn_in, T, d_dense_inter);
++            const bool fpq = (!ffn_in_ready && hip_xq != nullptr && hip_xsc != nullptr);
++            if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr, fpq ? hip_xq : nullptr, fpq ? hip_xsc : nullptr);
++            qlin(l.d_w1, d_ffn_in, T, d_dense_inter, fpq);
+             const bool fuse_dact = (T <= 8 && !l.d_w2.bf && !sub_cb);
+             if (!fuse_dact) nc_clamped_relu2_inplace(d_dense_inter, (int64_t)T * 12288, CLAMP, st);
+             if (use_wstep) {
+@@ -5414,8 +5424,9 @@ void Engine::forward(const int* ids, int T) {
+             else nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, pack.is_gguf);
+             hts(3);
+         } else if (l.ffn == 2) {
+-            if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
+-            if (!(dbgp & 8)) qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
++            const bool fpq = (!ffn_in_ready && hip_xq != nullptr && hip_xsc != nullptr);
++            if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr, fpq ? hip_xq : nullptr, fpq ? hip_xsc : nullptr);
++            if (!(dbgp & 8)) qlin(l.sh_w1, d_ffn_in, T, d_shared_inter, fpq);
+             if (sub_cb) { sub_cb("ffn_in", d_ffn_in, (size_t)T * H * 2); sub_cb("shared_inter", d_shared_inter, (size_t)T * IDIM * 2); }
+             const bool late_write = defer_pool || peer || use_wstep;  // the routed output is produced after the shared expert (or deferred via wide_step)
+             if (late_write) { if (!(dbgp & 8)) qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out); }
+-- 
+2.56.1.windows.2
+

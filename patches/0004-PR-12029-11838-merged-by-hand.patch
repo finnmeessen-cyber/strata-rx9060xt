@@ -1,0 +1,1090 @@
+From 7e9722b27a3b95bc6d87c1fd3845b06ef6efb798 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Tue, 29 Dec 2026 03:11:11 +0100
+Subject: [PATCH 04/17] PR #12029 + #11838 merged by hand
+
+---
+ engine/src/nemochonk/nc_unit_test.cpp        | 111 +++++++++++++
+ engine/src/nemochonk/ncx/ncx_arch.hpp        |  25 +--
+ engine/src/nemochonk/ncx/ncx_dmtp.inc        |  19 ++-
+ engine/src/nemochonk/ncx/ncx_kernels.hpp     |  16 +-
+ engine/src/nemochonk/ncx/ncx_main.cu         |   7 +-
+ engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh |  18 +-
+ engine/src/nemochonk/ncx/ncx_serve.inc       | 165 +++++++++++--------
+ engine/src/nemochonk/ncx/ncx_spec2.inc       | 135 +++++++++++----
+ engine/src/nemochonk/ncx/ncx_spec_sample.hpp | 150 +++++++++++++++++
+ 9 files changed, 521 insertions(+), 125 deletions(-)
+ create mode 100644 engine/src/nemochonk/ncx/ncx_spec_sample.hpp
+
+diff --git a/engine/src/nemochonk/nc_unit_test.cpp b/engine/src/nemochonk/nc_unit_test.cpp
+index ed0bc7f..e238813 100644
+--- a/engine/src/nemochonk/nc_unit_test.cpp
++++ b/engine/src/nemochonk/nc_unit_test.cpp
+@@ -10,6 +10,7 @@
+ #include "ncx/ncx_gdp_halo_plan.hpp"
+ #include "ncx/ncx_iq_codec.cuh"
+ #include "ncx/ncx_prefill_clamp.hpp"
++#include "ncx/ncx_spec_sample.hpp"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -17,8 +18,10 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <functional>
++#include <map>
+ #include <random>
+ #include <set>
++#include <unordered_map>
+ #include <vector>
+ 
+ using namespace strata::nemochonk;
+@@ -3154,6 +3157,113 @@ static bool test_iq1s_codec_parity() {
+     return ok;
+ }
+ 
++static bool test_ncx_lc_spec_sampling() {
++    bool ok = true; struct Cand { int32_t id; float val; };
++    auto make_p = [](std::initializer_list<std::pair<int32_t, double>> e) {
++        ncx::TargetDist d; for (auto& kv : e) { d.ids[d.n] = kv.first; d.probs[d.n++] = kv.second; d.tot += kv.second; }
++        ncx::normalize_target_dist(d); return d;
++    };
++    auto make_q = [](std::initializer_list<std::pair<int32_t, double>> e) {
++        ncx::DraftDist q; double s = 0.0; for (auto& kv : e) { q.ids[q.n] = kv.first; q.probs[q.n++] = kv.second; s += kv.second; }
++        if (s > 0.0) { for (int i = 0; i < q.n; ++i) q.probs[i] /= s; } return q;
++    };
++    auto analytical_err = [](const ncx::TargetDist& p, const ncx::DraftDist& q, int32_t onehot, double* acc_out) {
++        std::unordered_map<int32_t, double> pm, om; for (int i = 0; i < p.n; ++i) pm[p.ids[i]] += p.probs[i];
++        std::vector<std::pair<int32_t, double>> ql;
++        if (q.n <= 0) ql.push_back({onehot, 1.0}); else for (int i = 0; i < q.n; ++i) ql.push_back({q.ids[i], q.probs[i]});
++        double acc = 0.0, err = 0.0;
++        for (auto& kv : ql) {
++            const int32_t d = kv.first; const double qd = kv.second, pd = pm.count(d) ? pm[d] : 0.0;
++            const double a = (pd <= 0.0) ? 0.0 : ((qd <= 0.0 || pd >= qd) ? 1.0 : pd / qd);
++            acc += qd * a; om[d] += qd * a;
++            if (1.0 - a > 0.0) {
++                double Z = 0.0; for (int i = 0; i < p.n; ++i) { const double df = p.probs[i] - q.prob_of(p.ids[i], d); if (df > 0.0) Z += df; }
++                for (int i = 0; i < p.n; ++i) { const double df = p.probs[i] - q.prob_of(p.ids[i], d); if (df > 0.0) om[p.ids[i]] += qd * (1.0 - a) * (df / Z); }
++            }
++        }
++        for (auto& kv : pm) err = std::max(err, std::fabs((om.count(kv.first) ? om[kv.first] : 0.0) - kv.second));
++        for (auto& kv : om) err = std::max(err, std::fabs(kv.second - (pm.count(kv.first) ? pm[kv.first] : 0.0)));
++        if (acc_out) { *acc_out = acc; } return err;
++    };
++    // 1. Exact NCX_SPEC_SAMPLED=1 bit-exact RNG & draw parity (stock ncx_sample_cands vs build_target_dist_*)
++    std::mt19937_64 g(123456789ull), vrng(777), drng(888); std::normal_distribution<float> nd(0.0f, 3.0f);
++    std::vector<float> lg(4096); for (float& v : lg) v = nd(g);
++    lg[77] = std::numeric_limits<float>::quiet_NaN(); lg[99] = std::numeric_limits<float>::infinity();
++    int parity_ok = 0;
++    for (float T : {0.7f, 1.0f}) for (float tp : {1.0f, 0.9f}) for (float mp : {0.0f, 0.005f}) for (int tk : {0, 40}) {
++        std::mt19937_64 r1(42), r2(42); std::vector<Cand> c1, c2;
++        for (size_t i = 0; i < lg.size(); ++i) if (std::isfinite(lg[i]) && lg[i] > 2.0f) { c1.push_back({(int32_t)i, lg[i]}); c2.push_back({(int32_t)i, lg[i]}); }
++        ncx::TargetDist df, dc; ncx::build_target_dist_full(lg.data(), lg.size(), T, tp, mp, tk, df);
++        ncx::build_target_dist_cands(c1.data(), (int)c1.size(), T, tp, mp, tk, dc);
++        std::sort(c2.begin(), c2.end(), [](const Cand& a, const Cand& b) { return a.val > b.val || (a.val == b.val && a.id < b.id); });
++        const int n = std::min<int>((int)c2.size(), tk > 0 ? std::min(512, tk) : 512);
++        double p[512], sum = 0.0, tot = 0.0; int keep = n;
++        for (int i = 0; i < n; ++i) { p[i] = std::exp((c2[(size_t)i].val - c2[0].val) / T); sum += p[i]; }
++        for (int i = 0; i < n; ++i) p[i] /= sum;
++        if (mp > 0.f) for (int i = 0; i < n; ++i) if (p[i] < (double)mp * p[0]) { keep = std::max(1, i); break; }
++        if (tp < 1.0f) { double c = 0.0; for (int i = 0; i < keep; ++i) { c += p[i]; if (c >= (double)tp) { keep = i + 1; break; } } }
++        for (int i = 0; i < keep; ++i) tot += p[i];
++        for (int s = 0; s < 32; ++s) {
++            const double u = std::uniform_real_distribution<double>(0.0, tot)(r1); double c = 0.0; int a = c2[0].id;
++            for (int i = 0; i < keep; ++i) { c += p[i]; if (u <= c) { a = c2[(size_t)i].id; break; } }
++            const int b = ncx::sample_target_dist(dc, r2); ok &= (a == b); parity_ok += (a == b);
++        }
++        ok &= (r1() == r2() && df.n > 0);
++    }
++    // 2. Edge cases + 262K unclipped vocab + sharpened q_beta vs naive + causal suffix-tail & pre-sample gating MC
++    double max_err = 0.0, acc = 0.0, sharp_gain = 0.0, mc_tvd = 0.0;
++    auto p = make_p({{10, 0.6}, {20, 0.4}}), p1 = make_p({{5, 1.0}}); ncx::DraftDist onehot{}; int32_t out = -1;
++    max_err = std::max(max_err, analytical_err(p, make_q({{99, 0.5}, {10, 0.5}}), -1, &acc));
++    max_err = std::max(max_err, analytical_err(p, make_q({{10, 0.6}, {20, 0.4}}), -1, &acc)); ok &= (std::fabs(acc - 1.0) < 1e-12);
++    max_err = std::max(max_err, analytical_err(p, onehot, 10, &acc)); ok &= (std::fabs(acc - 0.6) < 1e-12);
++    max_err = std::max(max_err, analytical_err(p, onehot, 999, &acc)); ok &= (acc == 0.0);
++    max_err = std::max(max_err, analytical_err(p1, onehot, 5, &acc)); ok &= (std::fabs(acc - 1.0) < 1e-12);
++    max_err = std::max(max_err, analytical_err(p, make_q({{200, 0.6}, {201, 0.4}}), -1, &acc)); ok &= (acc == 0.0);
++    ok &= ncx::lc_verify_step(p, make_q({{30, 1.0}}), 10, vrng, out) && out == 10;
++    ncx::DraftDist qo; qo.n = 2; qo.ids[0] = 10; qo.probs[0] = 0.6; qo.ids[1] = 20; qo.probs[1] = 0.6;
++    for (int i = 0; i < 32; ++i) { ncx::lc_verify_step(p, qo, 10, vrng, out); ok &= (out == 10 || out == 20); }
++    std::vector<float> row(262144, -20.0f);
++    for (int i = 0; i < 120; ++i) row[(i < 40) ? (size_t)(100 + i * 3) : (size_t)(200000 + i * 7)] = 12.0f - 1.8f * std::log1p((float)i);
++    ncx::TargetDist pf; ncx::build_target_dist_full(row.data(), row.size(), 0.7f, 0.9f, 0.005f, 0, pf); ncx::normalize_target_dist(pf);
++    int32_t qt[64]; float ql[64];
++    for (int i = 0; i < 64; ++i) { qt[i] = (i < 40) ? (100 + i * 3) : (5000 + i); ql[i] = (i < 40) ? (0.55f * (12.0f - 1.8f * std::log1p((float)i))) : (1.5f - 0.05f * (float)i); }
++    ncx::DraftDist qs, qn; double acc_s = 0.0, acc_n = 0.0;
++    (void)ncx::sample_draft_from_cands(qt, ql, 64, qt[0], 0.7f, 0.9f, 0.005f, 0, qs, drng, ncx::SpecDraftCfg::DEFAULT_TEMP_SCALE);
++    (void)ncx::sample_draft_from_cands(qt, ql, 64, qt[0], 0.7f, 0.9f, 0.005f, 0, qn, drng, 1.0f);
++    max_err = std::max(max_err, analytical_err(pf, qs, -1, &acc_s)); max_err = std::max(max_err, analytical_err(pf, qn, -1, &acc_n));
++    sharp_gain = acc_s - acc_n; ok &= (sharp_gain > 0.05);
++    const float pr[5] = {0.8f, 0.8f, 0.90f, 0.90f, 0.90f};
++    ok &= (ncx::trim_suffix_tail_causal(2, pr, 5, 7, 2.44, 0.64, 0.3, [](int r) { return 10.0 + 6.0 * (r - 1); }) == 2);
++    ok &= (ncx::trim_suffix_tail_causal(2, pr, 5, 7, 2.44, 0.64, 0.3, [](int r) { return 10.0 + 1.0 * (r - 1); }) == 5);
++    const int EOS = 2, TRIALS = 200000;
++    auto td = [&](int v) { static const double P[4][4] = {{0.28,0.26,0.22,0.24},{0.10,0.65,0.10,0.15},{0.25,0.25,0.25,0.25},{0.35,0.30,0.15,0.20}}; return make_p({{0,P[v][0]},{1,P[v][1]},{2,P[v][2]},{3,P[v][3]}}); };
++    auto qd = [&](int v) { static const double Q[4][4] = {{0.30,0.25,0.20,0.25},{0.12,0.62,0.08,0.18},{0.25,0.25,0.25,0.25},{0.38,0.28,0.14,0.20}}; return make_q({{0,Q[v][0]},{1,Q[v][1]},{2,Q[v][2]},{3,Q[v][3]}}); };
++    auto mq = [&](int v) { auto q = qd(v); double m = 0.0; for (int i = 0; i < q.n; ++i) m = std::max(m, q.probs[i]); return m; };
++    auto dq = [&](const ncx::DraftDist& q) { double u = std::uniform_real_distribution<double>(0.0, 1.0)(drng), c = 0.0; for (int i = 0; i < q.n; ++i) { c += q.probs[i]; if (u < c) return q.ids[i]; } return q.ids[q.n - 1]; };
++    std::map<std::vector<int>, double> ex; std::map<std::vector<int>, uint64_t> cnt;
++    std::function<void(std::vector<int>, double)> f_ex = [&](std::vector<int> s, double w) { if (s.size() == 3 || (!s.empty() && s.back() == EOS)) { ex[s] += w; return; } auto d = td(s.empty() ? 1 : s.back()); for (int x = 0; x < 4; ++x) { auto n = s; n.push_back(x); f_ex(n, w * d.probs[x]); } };
++    f_ex({}, 1.0);
++    for (int t = 0; t < TRIALS; ++t) {
++        std::vector<int> seq; int y = 1;
++        while (seq.size() < 3) {
++            const int bud = 3 - (int)seq.size(); const double m0 = mq(y);
++            if (bud == 1 || m0 < 0.35) { int tk = ncx::sample_target_dist(td(y), vrng); seq.push_back(tk); if (tk == EOS) break; y = tk; continue; }
++            int ch[2], K = 0, n_acc = 0, am[3] = {}, prev = y; ncx::DraftDist cq[2]; bool all = true, st = false;
++            if (m0 < 0.50) { ch[K] = 0; cq[K++] = ncx::DraftDist{}; } else { auto q0 = qd(y); int d0 = dq(q0); ch[K] = d0; cq[K++] = q0; if (bud >= 3 && d0 != EOS && mq(d0) >= 0.50) { auto q1 = qd(d0); ch[K] = dq(q1); cq[K++] = q1; } }
++            for (int r = 0; r < K; ++r) { int ot = 0; bool a = ncx::lc_verify_step(td(prev), cq[r], ch[r], vrng, ot); am[r] = ot; if (a && ch[r] != EOS) { ++n_acc; prev = ch[r]; } else { all = false; break; } }
++            if (all) am[K] = ncx::sample_target_dist(td(prev), vrng);
++            for (int j = 0; j < n_acc && !st; ++j) { seq.push_back(ch[j]); if (ch[j] == EOS) st = true; }
++            if (!st && seq.size() < 3) { seq.push_back(am[n_acc]); if (am[n_acc] == EOS) st = true; }
++            if (st) break; else y = seq.back();
++        }
++        cnt[seq]++;
++    }
++    double l1 = 0.0; for (auto& kv : ex) l1 += std::fabs((double)cnt[kv.first] / TRIALS - kv.second);
++    mc_tvd = 0.5 * l1; ok &= (mc_tvd < 6e-3 && max_err < 1e-12);
++    std::printf("[%s] ncx Leviathan-Chen spec sampling: parity=%d/512 max_err=%.3e sharp_gain=%+.3f mc_tvd=%.4f\n", ok ? "PASS/CHECK" : "FAIL", parity_ok, max_err, sharp_gain, mc_tvd);
++    return ok;
++}
++
+ int main() {
+     std::setvbuf(stdout, nullptr, _IONBF, 0);
+     bool ok = true;
+@@ -3204,6 +3314,7 @@ int main() {
+     ok &= test_random_default_seed();
+     ok &= test_ncx_tmax_clamp_11238();
+     ok &= test_iq1s_codec_parity();
++    ok &= test_ncx_lc_spec_sampling();
+     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
+     return ok ? 0 : 1;
+ }
+diff --git a/engine/src/nemochonk/ncx/ncx_arch.hpp b/engine/src/nemochonk/ncx/ncx_arch.hpp
+index 35a6980..8a2fdad 100644
+--- a/engine/src/nemochonk/ncx/ncx_arch.hpp
++++ b/engine/src/nemochonk/ncx/ncx_arch.hpp
+@@ -15,6 +15,7 @@
+ //   TURING / VOLTA / PASCAL                                                              sm_75 / 70 / 60,61 -> nc-vast2
+ //   HOPPER    H100 / H200                                                                sm_90    (not a target, falls back to the AMPERE-like defaults)
+ #pragma once
++#include <algorithm>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <cstdio>
+@@ -75,7 +76,7 @@ struct ArchConfig {
+     bool spec_mtp = false;       // serve: draft with the DMTP-5 chain (needs --dmtp5); NCX_SPEC_MTP=0|1
+     int spec_max_t = 8;          // largest verify window (rows) of serve; NCX_SPEC_MAXT
+     double spec_gate = 1.0;      // MTP is drafted every cycle while its measured rate ratio vs plain is >= this (0 = every cycle); NCX_SPEC_MTPGATE
+-    bool spec_sampled = false;   // serve: also draft requests with temperature > 0 (lossless Target Direct Sample Match); NCX_SPEC_SAMPLED=0|1
++    int spec_sampled = 0;        // serve: draft temperature > 0 (0=off, 1=Target Direct Sample Match, 2=Leviathan-Chen rejection); NCX_SPEC_SAMPLED=0|1|2
+     double spec_gate_sampled = 0.0;  // for temperature > 0: pause MTP while measured speed ratio is below this
+     double spec_rho0 = 0.29;     // prior cost of one more window row as a share of a plain step (the policy measures the real one); NCX_SPEC_RHO
+     float dcut = 0.35f;
+@@ -180,7 +181,7 @@ inline ArchConfig arch_table(ArchClass c) {
+             // 5090 152-174 -> 231, 5090 Ultra 135 -> 185 tok/s (tau 1.6); the default policy (rate-ratio gate, dcut 0.22) gave 196 / 195 / 161.
+             k.spec_mtp = true;
+             k.spec_gate = 0.0;
+-            k.spec_sampled = true;
++            k.spec_sampled = 1;
+             k.spec_gate_sampled = 0.0;
+             k.spec_rho0 = 0.16;
+             k.dcut = 0.20f;
+@@ -263,7 +264,7 @@ inline ArchConfig arch_table(ArchClass c) {
+             // graphs stay on: 35.1 vs 33.7 tok/s without
+             k.spec_mtp = true;         // P03: enable Fast Partial-MTP & sampled drafting on GB10 UMA
+             k.spec_gate = 0.0;
+-            k.spec_sampled = true;
++            k.spec_sampled = 1;
+             k.spec_gate_sampled = 0.0;
+             k.dcut = 0.25f;
+             k.mtp_max_depth = 4;
+@@ -360,7 +361,7 @@ inline ArchConfig arch_table(ArchClass c) {
+             k.default_tmax = 4096;     // Strix Halo UMA FULL mode: tmax 4096 maximizes prefill with zero pool penalty
+             k.spec_mtp = true;         // Fast Partial-MTP + dedup verify: Compact 33.9 -> 43.1, Ultra 31.7 -> 43.2 tok/s (4/4 identical)
+             k.spec_gate = 0.0;
+-            k.spec_sampled = true;     // Strix Halo A/B: +23-62% IQ3_S / +15-53% IQ2_XXS at T=1.0, 100% bit-exact (NCX_SPEC_SAMPLED=0 disables)
++            k.spec_sampled = 1;     // Strix Halo A/B: +23-62% IQ3_S / +15-53% IQ2_XXS at T=1.0, 100% bit-exact (NCX_SPEC_SAMPLED=0 disables)
+             k.dcut = 0.35f;
+             k.mtp_max_depth = 3;
+             k.shortcut_overlap = false; // Strix Halo A/B: overlap regressed 33.5 -> 29.4 tok/s
+@@ -397,22 +398,22 @@ inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a, double vram_cap_gi
+     switch (a.cls) {
+         case ArchClass::BW_SMALL:
+             if (gib <= 12.5) k.default_tmax = 1024;
+-            if (gib >= 22.0) { k.spec_sampled = true; k.spec_gate_sampled = 0.0; }
+-            else if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 1.0; }
++            if (gib >= 22.0) { k.spec_sampled = 1; k.spec_gate_sampled = 0.0; }
++            else if (gib >= 11.0) { k.spec_sampled = 1; k.spec_gate_sampled = 1.0; }
+             break;
+         case ArchClass::ADA:
+-            if (gib >= 22.0) { k.default_tmax = 4096; k.spec_sampled = true; k.spec_gate_sampled = 0.0; }
+-            else if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 1.0; }
++            if (gib >= 22.0) { k.default_tmax = 4096; k.spec_sampled = 1; k.spec_gate_sampled = 0.0; }
++            else if (gib >= 11.0) { k.spec_sampled = 1; k.spec_gate_sampled = 1.0; }
+             if (gib <= 12.5) k.default_tmax = 1024;
+             if (gib >= 15.5) k.shortcut_overlap = true;  // P10: +8.7% to +17.2% on 4090; keep OFF on <=12 GB / 8 GB (4060 regressed -3.2% to -4.2%)
+             break;
+         case ArchClass::AMPERE:
+             if (gib <= 8.5) k.default_tmax = 512;
+-            if (gib >= 22.0) { k.spec_sampled = true; k.spec_gate_sampled = 0.0; }
+-            else if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 1.0; }
++            if (gib >= 22.0) { k.spec_sampled = 1; k.spec_gate_sampled = 0.0; }
++            else if (gib >= 11.0) { k.spec_sampled = 1; k.spec_gate_sampled = 1.0; }
+             if (gib >= 15.5) k.shortcut_overlap = true;  // P10: +8.7% to +16.0% on 3090; keep OFF on <=12 GB / 8 GB
+             break;
+-        case ArchClass::RDNA4: if (gib <= 16.5) k.default_tmax = 1024; if (gib >= 22.0) k.spec_sampled = true; break;
++        case ArchClass::RDNA4: if (gib <= 16.5) k.default_tmax = 1024; if (gib >= 22.0) k.spec_sampled = 1; break;
+         case ArchClass::RDNA3: if (gib <= 12.5) k.default_tmax = 1024; break;
+         case ArchClass::RDNA2: if (gib <= 8.5) k.default_tmax = 1024; break;
+         default: break;
+@@ -442,7 +443,7 @@ inline void arch_apply_env(ArchConfig& k) {
+     if (k.spec_max_t < 1) k.spec_max_t = 1;
+     if (k.spec_max_t > 8) k.spec_max_t = 8;
+     if (const char* v = std::getenv("NCX_SPEC_RHO")) k.spec_rho0 = std::atof(v);
+-    if (const char* v = std::getenv("NCX_SPEC_SAMPLED")) k.spec_sampled = std::atoi(v) != 0;
++    if (const char* v = std::getenv("NCX_SPEC_SAMPLED")) k.spec_sampled = std::max(0, std::min(2, std::atoi(v)));
+     if (const char* v = std::getenv("NCX_SPEC_MTPGATE")) { k.spec_gate = std::atof(v); k.spec_gate_sampled = k.spec_gate; }
+     k.default_tmax = env_int("NCX_TMAX", k.default_tmax);
+     k.expert_i8 = env_int("NCX_EXP_I8", k.expert_i8);
+diff --git a/engine/src/nemochonk/ncx/ncx_dmtp.inc b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+index 5405366..9cad15b 100644
+--- a/engine/src/nemochonk/ncx/ncx_dmtp.inc
++++ b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+@@ -262,8 +262,8 @@ bool Engine::load_dmtp(const std::string& path) {
+         m.d_ctx_toks = dalloc<int32_t>((size_t)Mtp::PROXY_CTX);
+         CK(cudaMallocHost(&m.h_ctx_rows, (size_t)Mtp::PROXY_CTX * sizeof(int32_t)));
+         CK(cudaMallocHost(&m.h_ctx_toks, (size_t)Mtp::PROXY_CTX * sizeof(int32_t)));
+-        m.d_proxy_out = dalloc<ncx::MtpProxyResult>(1);
+-        CK(cudaMallocHost(&m.h_proxy_out, sizeof(ncx::MtpProxyResult)));
++        m.d_proxy_pkt = dalloc<ncx::MtpProxyPacket>(1);
++        CK(cudaMallocHost(&m.h_proxy_pkt, sizeof(ncx::MtpProxyPacket)));
+ 
+         // Initialize unused context slots to -1 and pack all 16,384 base rows straight from lm_head.q/sc
+         CK(cudaMemsetAsync(m.d_dvocab + Mtp::PROXY_BASE, 0xFF, (size_t)Mtp::PROXY_CTX * sizeof(int32_t), st));
+@@ -384,10 +384,10 @@ ncx::MtpProxyResult Engine::mtp_score_head(const bf16* h_row) {
+     ncx::launch_mtp_proxy_head(h_row, lm_head.fwht, make_lm_view(lm_head),
+                                m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, Mtp::PROXY_TILES,
+                                m.d_proxy_xrot, m.d_proxy_act, m.d_proxy_tm, m.d_proxy_tz,
+-                               m.d_proxy_cval, m.d_proxy_crow, m.d_proxy_out, st);
+-    CK(cudaMemcpyAsync(m.h_proxy_out, m.d_proxy_out, sizeof(ncx::MtpProxyResult), cudaMemcpyDeviceToHost, st));
++                               m.d_proxy_cval, m.d_proxy_crow, &m.d_proxy_pkt->best, st);
++    CK(cudaMemcpyAsync(&m.h_proxy_pkt->best, &m.d_proxy_pkt->best, sizeof(ncx::MtpProxyResult), cudaMemcpyDeviceToHost, st));
+     CK(cudaStreamSynchronize(st));
+-    return *m.h_proxy_out;
++    return m.h_proxy_pkt->best;
+ }
+ 
+ // Single-row (N=1) CUDA-Graph-capturable MTP body:
+@@ -478,7 +478,7 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row)
+     ncx::launch_mtp_proxy_head(h_out, lm_head.fwht, make_lm_view(lm_head),
+                                m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, Mtp::PROXY_TILES,
+                                m.d_proxy_xrot, m.d_proxy_act, m.d_proxy_tm, m.d_proxy_tz,
+-                               m.d_proxy_cval, m.d_proxy_crow, m.d_proxy_out, st);
++                               m.d_proxy_cval, m.d_proxy_crow, &m.d_proxy_pkt->best, st, &m.d_proxy_pkt->cands);
+ }
+ 
+ // Execute one Fast Partial-MTP draft step (graph-captured, 0 mid-draft CPU syncs):
+@@ -486,7 +486,7 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row)
+ //   step_kind 1: Pass 1 reusing precomputed anchor (u0_anchor, x_attn_anchor) -> out
+ //   step_kind >= 2 (even): Depth 2,4,6 chained from (prev_tok, out) -> out_b (g_chain_ab)
+ //   step_kind >= 3 (odd):  Depth 3,5,7 chained from (prev_tok, out_b) -> out (g_chain_ba)
+-ncx::MtpProxyResult Engine::mtp_draft_step(const int* tok_or_null, int cell_pos, int step_kind) {
++ncx::MtpProxyResult Engine::mtp_draft_step(const int* tok_or_null, int cell_pos, int step_kind, bool fetch_cands) {
+     Mtp& m = mtp;
+     if (pp_on) pp_end();
+     mtp_flush_ctx();
+@@ -523,9 +523,10 @@ ncx::MtpProxyResult Engine::mtp_draft_step(const int* tok_or_null, int cell_pos,
+     } else {
+         mtp_step_graph_body(h_in, h_out, reuse_row);
+     }
+-    CK(cudaMemcpyAsync(m.h_proxy_out, m.d_proxy_out, sizeof(ncx::MtpProxyResult), cudaMemcpyDeviceToHost, st));
++    const size_t copy_bytes = fetch_cands ? sizeof(ncx::MtpProxyPacket) : sizeof(ncx::MtpProxyResult);
++    CK(cudaMemcpyAsync(m.h_proxy_pkt, m.d_proxy_pkt, copy_bytes, cudaMemcpyDeviceToHost, st));
+     CK(cudaStreamSynchronize(st));
+-    return *m.h_proxy_out;
++    return m.h_proxy_pkt->best;
+ }
+ 
+ // MTP block on N (token, trunk-hidden) pairs: out = m.out [N, 3072] (batched / fallback path)
+diff --git a/engine/src/nemochonk/ncx/ncx_kernels.hpp b/engine/src/nemochonk/ncx/ncx_kernels.hpp
+index 9ba33a2..287fef9 100644
+--- a/engine/src/nemochonk/ncx/ncx_kernels.hpp
++++ b/engine/src/nemochonk/ncx/ncx_kernels.hpp
+@@ -3,6 +3,7 @@
+ #include <cuda_bf16.h>
+ #include <cuda_fp16.h>
+ #include <cuda_runtime.h>
++#include <cstddef>
+ #include <cstdint>
+ 
+ namespace ncx {
+@@ -193,6 +194,19 @@ struct MtpProxyResult {
+     float logit;      // exact logit of best token
+     int32_t row;      // proxy row index
+ };
++struct MtpProxyCands {
++    static constexpr int MAX_K = 64;
++    int32_t count;          // valid rescored candidates in [0..MAX_K]
++    int32_t pad;
++    int32_t tok[MAX_K];     // global token IDs in [0..VOCAB-1]
++    float logit[MAX_K];     // exact lm_head logits for tok[0..count-1]
++};
++struct MtpProxyPacket {
++    MtpProxyResult best;
++    MtpProxyCands cands;
++};
++static_assert(offsetof(MtpProxyPacket, best) == 0 && sizeof(MtpProxyResult) == 16,
++              "MtpProxyPacket::best must start at offset 0 for 16-byte greedy DMA readback");
+ struct MtpLmHeadView {
+     int code = 0;                // C_S8_K, C_S4_K, C_S3_K, C_MXFP4, or 0 (BF16)
+     const int8_t* q = nullptr;   // S8_K
+@@ -229,7 +243,7 @@ void launch_mtp_proxy_head(const __nv_bfloat16* x, bool fwht,
+                            const int32_t* d_dvocab, const uint4* proxy_codes, const __half2* proxy_scales,
+                            int n_tiles, float* d_x_rot, MtpActBlk32* d_act_blk,
+                            float* d_tile_m, float* d_tile_z, float* d_cand_val, int32_t* d_cand_row,
+-                           MtpProxyResult* d_out, cudaStream_t st);
++                           MtpProxyResult* d_out, cudaStream_t st, MtpProxyCands* d_cands = nullptr);
+ 
+ struct LogitCand { int32_t id; float val; };
+ void launch_filter_logits(const float* logits, int vocab, const float* d_max_val, float offset, int32_t* d_cnt,
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index fd69d08..0d50d5f 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -17,6 +17,7 @@
+ #include "ncx_prefill_clamp.hpp"
+ #include "ncx_cpu_expert.hpp"
+ #include "ncx_kernels.hpp"
++#include "ncx_spec_sample.hpp"
+ #include "ncx_kvarena.hpp"
+ #include "ncx_pack.hpp"
+ #include "ncx_elastic_hip.hpp"
+@@ -1659,7 +1660,7 @@ struct Engine {
+         float *d_proxy_tm = nullptr, *d_proxy_tz = nullptr, *d_proxy_cval = nullptr;
+         int32_t *d_proxy_crow = nullptr, *d_ctx_rows = nullptr, *d_ctx_toks = nullptr;
+         int32_t *h_ctx_rows = nullptr, *h_ctx_toks = nullptr;
+-        ncx::MtpProxyResult *d_proxy_out = nullptr, *h_proxy_out = nullptr;
++        ncx::MtpProxyPacket *d_proxy_pkt = nullptr, *h_proxy_pkt = nullptr;
+         std::vector<uint8_t> in_sub;          // [VOCAB]: 0 = absent, 1 = base 16K, 2 = dynamic context arena
+         std::vector<int32_t> ctx_ids;         // [PROXY_CTX] active token IDs in dynamic context slots
+         int ctx_prompt_used = 0, ctx_reply_cursor = 0;
+@@ -1690,7 +1691,7 @@ struct Engine {
+     void mtp_flush_ctx();
+     ncx::MtpProxyResult mtp_score_head(const bf16* h_row);
+     void mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row);
+-    ncx::MtpProxyResult mtp_draft_step(const int* tok_or_null, int cell_pos, int step_kind);
++    ncx::MtpProxyResult mtp_draft_step(const int* tok_or_null, int cell_pos, int step_kind, bool fetch_cands = false);
+     void mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* slot_off, bool commit);
+     void argmax_rows(int n, int* out);
+     int spec_generate(const std::vector<int>& prompt, int max_new, std::vector<int>& out, bool use_spec);
+@@ -6046,7 +6047,7 @@ int main(int argc, char** argv) {
+         }
+         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%, expected hit mass %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered, 100.0 * covered_hit);
+         return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
+-                             conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg);
++                             conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg, !no_look_arg);
+     }
+     if (cmd == "image") {
+         // image --vision VPACK [--vision-mode auto|gpu|cpu] --image PATH --ids-file F (prompt ids with the [IMG]=10 placeholders) --gen N
+diff --git a/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh b/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh
+index dc8d029..1696283 100644
+--- a/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh
++++ b/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh
+@@ -788,7 +788,8 @@ __global__ void __launch_bounds__(512) k_mtp_proxy_rescore(
+     const float* __restrict__ cand_val,
+     const int32_t* __restrict__ cand_row,
+     int n_tiles,
+-    MtpProxyResult* __restrict__ d_out) {
++    MtpProxyResult* __restrict__ d_out,
++    MtpProxyCands* __restrict__ d_cands) {
+     const int tid = threadIdx.x;  // 0..511
+     const int warp = tid >> 5;    // 0..15
+     const int lane = tid & 31;    // 0..31
+@@ -1041,6 +1042,17 @@ __global__ void __launch_bounds__(512) k_mtp_proxy_rescore(
+     if (lane == 0) s_wz[warp] = z_part;
+     __syncthreads();
+ 
++    if (d_cands) {
++        if (tid < n_cand) {
++            d_cands->tok[tid] = d_dvocab[s_crow[tid]];
++            d_cands->logit[tid] = s_exact[tid];
++        }
++        if (tid == 0) {
++            d_cands->count = n_cand;
++            d_cands->pad = 0;
++        }
++    }
++
+     if (tid == 0) {
+         float z_tot = 0.0f;
+         for (int w = 0; w < 16; ++w) z_tot += s_wz[w];
+@@ -1060,10 +1072,10 @@ void launch_mtp_proxy_head(const __nv_bfloat16* x, bool fwht,
+                            const int32_t* d_dvocab, const uint4* proxy_codes, const __half2* proxy_scales,
+                            int n_tiles, float* d_x_rot, MtpActBlk32* d_act_blk,
+                            float* d_tile_m, float* d_tile_z, float* d_cand_val, int32_t* d_cand_row,
+-                           MtpProxyResult* d_out, cudaStream_t st) {
++                           MtpProxyResult* d_out, cudaStream_t st, MtpProxyCands* d_cands) {
+     k_mtp_proxy_quant_x<<<24, 32, 0, st>>>(x, fwht ? 1 : 0, d_x_rot, d_act_blk);
+     k_mtp_proxy_score<<<n_tiles, 128, 0, st>>>(d_act_blk, d_dvocab, proxy_codes, proxy_scales,
+                                                d_tile_m, d_tile_z, d_cand_val, d_cand_row);
+     k_mtp_proxy_rescore<<<1, 512, 0, st>>>(d_x_rot, lm, d_dvocab,
+-                                           d_tile_m, d_tile_z, d_cand_val, d_cand_row, n_tiles, d_out);
++                                           d_tile_m, d_tile_z, d_cand_val, d_cand_row, n_tiles, d_out, d_cands);
+ }
+diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/ncx_serve.inc
+index 948d5fc..3b63307 100644
+--- a/engine/src/nemochonk/ncx/ncx_serve.inc
++++ b/engine/src/nemochonk/ncx/ncx_serve.inc
+@@ -284,69 +284,52 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
+     return true;
+ }
+ 
++// Tekken reserves ids < 1000 for control tokens, but only the named ones in
++// tokenizer-serve/vocab.json are ever legitimate output. The rest are unnamed
++// <SPECIAL_n> placeholders: sampling them self-reinforces into garbage, so they
++// are never samplable (sampled or greedy). Allowlist = named ids from vocab.json.
++static bool ncx_forbidden_special(int id) {
++    if (id < 0 || id >= 1000) return false;
++    switch (id) {
++        case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 8:
++        case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16:
++        case 17: case 18: case 19: case 24: case 25: case 32: case 33: case 34:
++        case 35: case 36: case 37:
++            return false;
++        default:
++            return true;
++    }
++}
++
++static int ncx_drop_placeholders(ncx::LogitCand* cands, int cnt) {
++    int w = 0;
++    for (int r = 0; r < cnt; ++r) if (!ncx_forbidden_special(cands[r].id)) cands[w++] = cands[r];
++    return w;
++}
++static void ncx_mask_placeholders(std::vector<float>& row) {
++    const size_t n = std::min<size_t>(row.size(), 1000);
++    for (size_t i = 0; i < n; ++i) if (ncx_forbidden_special((int)i)) row[i] = -1e30f;
++}
++
+ // host sampler over the top candidates of one logits row (temperature, top_k, top_p, min_p)
+ static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+-    const int NC = 512;
+-    auto safe_lg = [&](int id) -> float {
+-        const float v = lg[(size_t)id];
+-        return std::isfinite(v) ? v : -1e30f;
+-    };
+-    std::vector<int> idx(lg.size());
+-    for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int)i;
+-    std::partial_sort(idx.begin(), idx.begin() + NC, idx.end(), [&](int a, int b) { return safe_lg(a) > safe_lg(b); });
+-    int n = NC;
+-    if (top_k > 0) n = std::min(n, top_k);
+-    std::vector<double> p((size_t)n);
+-    const double mx = safe_lg(idx[0]);
+-    double sum = 0;
+-    for (int i = 0; i < n; ++i) { p[(size_t)i] = std::exp((safe_lg(idx[(size_t)i]) - mx) / temp); sum += p[(size_t)i]; }
+-    if (!(sum > 0.0) || !std::isfinite(sum)) return idx[0];
+-    for (auto& v : p) v /= sum;
+-    int keep = n;
+-    if (min_p > 0) { for (int i = 0; i < n; ++i) if (p[(size_t)i] < min_p * p[0]) { keep = i; break; } }
+-    if (top_p < 1.0f) { double c = 0; for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (c >= top_p) { keep = i + 1; break; } } }
+-    double tot = 0;
+-    for (int i = 0; i < keep; ++i) tot += p[(size_t)i];
+-    if (!(tot > 0.0) || !std::isfinite(tot)) return idx[0];
+-    double r = std::uniform_real_distribution<double>(0.0, tot)(rng), c = 0;
+-    for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (r <= c) return idx[(size_t)i]; }
+-    return idx[0];
++    std::vector<float> masked(lg);
++    ncx_mask_placeholders(masked);
++    ncx::TargetDist dist;
++    ncx::build_target_dist_full(masked.data(), masked.size(), temp, top_p, min_p, top_k, dist);
++    return ncx::sample_target_dist(dist, rng);
+ }
+ 
+ static int ncx_sample_cands(ncx::LogitCand* cands, int cnt, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+-    const int NC = 512;
+-    const int n_sort = std::min(cnt, (top_k > 0 ? std::min(NC, top_k) : NC));
+-    if (cnt > n_sort) {
+-        std::partial_sort(cands, cands + n_sort, cands + cnt, [](const ncx::LogitCand& a, const ncx::LogitCand& b) {
+-            return a.val > b.val || (a.val == b.val && a.id < b.id);
+-        });
+-    } else {
+-        std::sort(cands, cands + cnt, [](const ncx::LogitCand& a, const ncx::LogitCand& b) {
+-            return a.val > b.val || (a.val == b.val && a.id < b.id);
+-        });
+-    }
+-    const int n = n_sort;
+-    double p[512];
+-    const double mx = cands[0].val;
+-    double sum = 0.0;
+-    for (int i = 0; i < n; ++i) { p[i] = std::exp((cands[i].val - mx) / temp); sum += p[i]; }
+-    if (!(sum > 0.0) || !std::isfinite(sum)) return cands[0].id;
+-    for (int i = 0; i < n; ++i) p[i] /= sum;
+-    int keep = n;
+-    if (min_p > 0.f) { for (int i = 0; i < n; ++i) if (p[i] < (double)min_p * p[0]) { keep = i; break; } }
+-    if (keep < 1) keep = 1;
+-    if (top_p < 1.0f) { double c = 0.0; for (int i = 0; i < keep; ++i) { c += p[i]; if (c >= (double)top_p) { keep = i + 1; break; } } }
+-    double tot = 0.0;
+-    for (int i = 0; i < keep; ++i) tot += p[i];
+-    if (!(tot > 0.0) || !std::isfinite(tot)) return cands[0].id;
+-    double r = std::uniform_real_distribution<double>(0.0, tot)(rng), c = 0.0;
+-    for (int i = 0; i < keep; ++i) { c += p[i]; if (r <= c) return cands[i].id; }
+-    return cands[0].id;
++    ncx::TargetDist dist;
++    ncx::build_target_dist_cands(cands, cnt, temp, top_p, min_p, top_k, dist);
++    return ncx::sample_target_dist(dist, rng);
+ }
+ 
+ // GPU-side logit filter (#10659): runs atomics strictly in device VRAM (portable across CUDA & HIP/WDDM) and
+ // transfers only the surviving candidates instead of 1 MiB + 262k host partial_sort. Falls back losslessly to host on overflow.
+-static int ncx_sample_gpu_ptr(Engine& e, const float* d_row_logits, std::vector<float>& row, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
++static void ncx_build_target_dist_gpu_ptr(Engine& e, const float* d_row_logits, std::vector<float>& row,
++                                          float temp, float top_p, float min_p, int top_k, ncx::TargetDist& dist) {
+     static const bool gpu_sample_on = !std::getenv("NCX_GPU_SAMPLE") || std::atoi(std::getenv("NCX_GPU_SAMPLE")) != 0;
+     static constexpr int MAX_CAND = 2048;
+     static int32_t* h_cnt = nullptr;
+@@ -384,11 +367,22 @@ static int ncx_sample_gpu_ptr(Engine& e, const float* d_row_logits, std::vector<
+         if (cnt > 0 && cnt <= MAX_CAND) {
+             CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)cnt * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
+             CK(cudaStreamSynchronize(e.st));
+-            return ncx_sample_cands(h_cands, cnt, temp, top_p, min_p, top_k, rng);
++            const int kept = ncx_drop_placeholders(h_cands, cnt);
++            if (kept > 0) {
++                ncx::build_target_dist_cands(h_cands, kept, temp, top_p, min_p, top_k, dist);
++                return;
++            }
+         }
+     }
+     CK(cudaMemcpy(row.data(), d_row_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+-    return ncx_sample(row, temp, top_p, min_p, top_k, rng);
++    ncx_mask_placeholders(row);
++    ncx::build_target_dist_full(row.data(), row.size(), temp, top_p, min_p, top_k, dist);
++}
++
++static int ncx_sample_gpu_ptr(Engine& e, const float* d_row_logits, std::vector<float>& row, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
++    ncx::TargetDist dist;
++    ncx_build_target_dist_gpu_ptr(e, d_row_logits, row, temp, top_p, min_p, top_k, dist);
++    return ncx::sample_target_dist(dist, rng);
+ }
+ 
+ static int ncx_sample_gpu(Engine& e, std::vector<float>& row, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+@@ -445,15 +439,33 @@ struct NcxBatchSampler {
+         prepared_rows = n_rows;
+     }
+ 
+-    int sample_row(Engine& e, int r, std::vector<float>& row, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
++    void build_dist_row(Engine& e, int r, std::vector<float>& row, float temp, float top_p, float min_p, int top_k, ncx::TargetDist& dist) {
+         if (r >= 0 && r < prepared_rows) {
+             const int cnt = (int)h_cnt[r];
+             h_cnt[r] = -1;  // consume once; never allow stale reuse across cycles
+             if (cnt > 0 && cnt <= FAST_CAND) {
+-                return ncx_sample_cands(h_cands + (size_t)r * FAST_CAND, cnt, temp, top_p, min_p, top_k, rng);
++                const int kept = ncx_drop_placeholders(h_cands + (size_t)r * FAST_CAND, cnt);
++                if (kept > 0) {
++                    ncx::build_target_dist_cands(h_cands + (size_t)r * FAST_CAND, kept, temp, top_p, min_p, top_k, dist);
++                    return;
++                }
+             }
+         }
+-        return ncx_sample_gpu_ptr(e, e.d_logits + (size_t)r * VOCAB, row, temp, top_p, min_p, top_k, rng);
++        ncx_build_target_dist_gpu_ptr(e, e.d_logits + (size_t)r * VOCAB, row, temp, top_p, min_p, top_k, dist);
++    }
++
++    int sample_row(Engine& e, int r, std::vector<float>& row, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
++        ncx::TargetDist dist;
++        build_dist_row(e, r, row, temp, top_p, min_p, top_k, dist);
++        return ncx::sample_target_dist(dist, rng);
++    }
++
++    bool verify_lc_row(Engine& e, int r, std::vector<float>& row, float temp, float top_p, float min_p, int top_k,
++                       int draft_tok, const ncx::DraftDist& q_r, std::mt19937_64& rng, int& out_tok) {
++        ncx::TargetDist dist;
++        build_dist_row(e, r, row, temp, top_p, min_p, top_k, dist);
++        ncx::normalize_target_dist(dist);
++        return ncx::lc_verify_step(dist, q_r, draft_tok, rng, out_tok);
+     }
+ };
+ 
+@@ -467,7 +479,7 @@ static std::string ncx_pct_decode(const std::string& s) {
+ }
+ 
+ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis,
+-                         int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024) {
++                         int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024, bool use_look = true) {
+     tmax = ncx::clamp_prefill_tmax(tmax, e.Tmax);
+     struct Q {
+         std::mutex mu;
+@@ -706,7 +718,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             if (bad) { std::printf("ERR bad_token\n"); std::fflush(stdout); continue; }
+         }
+         if ((int)ids.size() >= e.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
+-        std::mt19937_64 rng(has_seed ? seed : strata::nemochonk::nc_random_seed());
++        const uint64_t req_seed = has_seed ? seed : strata::nemochonk::nc_random_seed();
++        std::mt19937_64 rng(req_seed);
+         const uint64_t h0 = e.tier.hits, m0 = e.tier.misses;
+ 
+         // ---- choose the checkpoint to resume from (Issue #10386: supports image prefix reuse + PR #10417 conv-cache) ----
+@@ -1093,7 +1106,16 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         // ---- decode ----
+         if (!std::isfinite(temp) || temp < 0.f) temp = 0.f;
+         auto pick = [&]() -> int {
+-            if (temp <= 0.f) return e.argmax_row0();
++            if (temp <= 0.f) {
++                int r = e.argmax_row0();
++                if (!ncx_forbidden_special(r)) return r;
++                // Rare: argmax is an unnamed placeholder. Rescan the host row
++                // and take the best allowed token instead of the GPU argmax.
++                CK(cudaMemcpy(row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
++                int best = r; float bv = -1e30f;
++                for (int i = 0; i < VOCAB; ++i) if (!ncx_forbidden_special(i) && row[(size_t)i] > bv) { bv = row[(size_t)i]; best = i; }
++                return best;
++            }
+             return ncx_sample_gpu(e, row, temp, top_p, min_p, top_k, rng);
+         };
+         int next = pick();
+@@ -1103,9 +1125,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         const double tg0 = now_s();
+         unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
+         unsigned long long mtp_drafted = 0, mtp_accepted = 0, mtp_used = 0, mtp_cycles = 0, mtp_emitted = 0;
+-        // Speculative decode: lossless Target Direct Sample Match for sampled requests when enabled by arch default or NCX_SPEC_SAMPLED=1.
+-        // Lossless: each verified row calls the exact same target sampler/RNG as plain decode and stops at the first mismatch.
+-        if (g_serve_spec && (temp <= 0.f || e.acfg.spec_sampled)) {
++        // Speculative decode: lossless Target Direct Sample Match (=1) or Leviathan-Chen rejection sampling (=2) when temp > 0.
++        if (g_serve_spec && (temp <= 0.f || e.acfg.spec_sampled > 0)) {
+             static Spec2* sp_greedy = nullptr;   // keep greedy and sampled cost/acceptance calibration separate
+             static Spec2* sp_sampled = nullptr;
+             static float last_sampled_temp = -1.f;
+@@ -1123,6 +1144,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             const size_t local_exp = e.pack.experts.size() > (size_t)e.peer_expert_count ? (e.pack.experts.size() - (size_t)e.peer_expert_count) : 1;
+             const bool peer_shrunk = e.peer_pool && (size_t)e.tier.nhot_active * 4 < local_exp;
+             S.cfg.use_mtp = mtp_live && e.acfg.spec_mtp && !peer_shrunk;  // the MTP cells are filled during prefill and checkpointed (sp-draft)
++            S.cfg.use_look = use_look;
+             S.cfg.rho0 = e.acfg.spec_rho0;
+             S.cfg.max_t = e.acfg.spec_max_t;
+             std::vector<int> pred;
+@@ -1153,6 +1175,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             else if (strata::core::slot_hold_reached(hold, gen_cnt, max_new)) finish = "hold";
+             std::function<int(int)> row_sampler;
+             std::function<void(int)> prepare_sampler;
++            std::function<bool(int, int, const ncx::DraftDist&, int&)> lc_verify;
++            const bool use_lc = (temp > 0.f && e.acfg.spec_sampled >= 2);
++            std::mt19937_64 draft_rng(SuffixDrafter::mix(req_seed ^ 0x9E3779B97F4A7C15ull));
++            ncx::SpecDraftCfg draft_cfg;
+             static NcxBatchSampler batch_sampler;
+             batch_sampler.prepared_rows = 0;
+             if (temp > 0.f) {
+@@ -1162,6 +1188,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+                 row_sampler = [&](int r) -> int {
+                     return batch_sampler.sample_row(e, r, row, temp, top_p, min_p, top_k, rng);
+                 };
++                if (use_lc) {
++                    draft_cfg = {true, temp, top_p, min_p, ncx::SpecDraftCfg::DEFAULT_TEMP_SCALE, top_k, &draft_rng};
++                    lc_verify = [&](int r, int draft_tok, const ncx::DraftDist& q_r, int& out_tok) -> bool {
++                        return batch_sampler.verify_lc_row(e, r, row, temp, top_p, min_p, top_k, draft_tok, q_r, rng, out_tok);
++                    };
++                }
+             }
+             while (std::strcmp(finish, "length") == 0 && gen_cnt < max_new && e.pos + 1 < e.max_ctx) {
+                 if (stop_req()) { finish = "stopped"; break; }
+@@ -1177,7 +1209,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+                     S.cfg.max_t = 1;
+                 }
+                 bool stop = false;
+-                const int n = spec2_cycle(S, y, step_budget, emitted, stop, row_sampler, prepare_sampler);
++                const int n = spec2_cycle(S, y, step_budget, emitted, stop, row_sampler, prepare_sampler,
++                                          use_lc ? &draft_cfg : nullptr, lc_verify);
+                 live.push_back(y);  // y was fed
+                 for (int i = 0; i + 1 < n; ++i) live.push_back(emitted[(size_t)i]);  // so were the accepted drafts; the last emitted token is not fed yet
+                 for (int i = 0; i < n; ++i) {
+diff --git a/engine/src/nemochonk/ncx/ncx_spec2.inc b/engine/src/nemochonk/ncx/ncx_spec2.inc
+index 5bfccc1..bdc3287 100644
+--- a/engine/src/nemochonk/ncx/ncx_spec2.inc
++++ b/engine/src/nemochonk/ncx/ncx_spec2.inc
+@@ -485,34 +485,52 @@ static void mtp_prefill_chunk(Engine& e, const int* prompt, int o, int T, int Pn
+ 
+ // Chained autoregressive Fast Partial-MTP drafting (depth 1..7) using CUDA Graphs, anchor reuse, and adaptive miss/cost gating.
+ // Commits Pass 1 cell (mpos advances by 1 if !anchor_ready); Depth 2..7 write tentative ring slots at mpos..mpos+5 without advancing mpos.
+-static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std::vector<float>& probs) {
++static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std::vector<float>& probs,
++                      const ncx::SpecDraftCfg* dcfg = nullptr, std::vector<ncx::DraftDist>* draft_qs = nullptr,
++                      double look_rate = 0.0) {
+     Engine& e = S.e;
+     Engine::Mtp& m = e.mtp;
+     const int EOS = 2;
++    const bool sample_q = (dcfg && dcfg->sample_q && dcfg->draft_rng);
+     chain.clear();
+     probs.clear();
++    if (draft_qs) draft_qs->clear();
++
++    auto pick_step = [&](const ncx::MtpProxyResult& pr) -> int {
++        if (!sample_q) return pr.tok;
++        ncx::DraftDist q_d;
++        const auto& c = m.h_proxy_pkt->cands;
++        const int tok = ncx::sample_draft_from_cands(c.tok, c.logit, c.count, pr.tok, dcfg->temp, dcfg->top_p, dcfg->min_p, dcfg->top_k, q_d, *dcfg->draft_rng, dcfg->draft_temp_scale);
++        if (draft_qs) draft_qs->push_back(q_d);
++        return tok;
++    };
+ 
+     const double t_chain0 = now_s();
+     ncx::MtpProxyResult pr1;
+-    if (m.anchor_ready) {
+-        pr1 = e.mtp_draft_step(nullptr, m.mpos - 1, 1);
+-        m.anchor_ready = false;
+-    } else {
+-        const int p0 = m.mpos;
+-        pr1 = e.mtp_draft_step(&y_cur, p0, 0);
+-        m.mpos = p0 + 1;
+-    }
+-    chain.push_back(pr1.tok);
+-    probs.push_back(pr1.prob);
++        if (m.anchor_ready) { pr1 = e.mtp_draft_step(nullptr, m.mpos - 1, 1, sample_q); m.anchor_ready = false; }
++        else { const int p0 = m.mpos; pr1 = e.mtp_draft_step(&y_cur, p0, 0, sample_q); m.mpos = p0 + 1; }
+ 
+     const int max_d = std::max(1, std::min({e.acfg.mtp_max_depth, S.cfg.max_t - 1, rem - 1, 7}));
+     const int b0 = Spec2::prob_bin(pr1.prob);
+     double run_cur = S.mp_q(0, b0);
+     double E_cur = 1.0 + run_cur;
+     const double q_hi = S.best_chain_q();
++    if (sample_q) {
++        // Depth-0 causal gate BEFORE drawing d_0 ~ q_0 (depends only on pre-sample pr1.prob, window costs & dt).
++        // Estimate best achievable chain rate across depths 1..max_d and avoid starving uncalibrated low-top1 bins.
++        const double c1 = S.cn[1] ? S.cw[1] : 7.5, dt0 = 1e3 * (now_s() - t_chain0);
++        double best_est = E_cur / (S.cost(2) + dt0), e_est = E_cur, r_est = run_cur;
++        for (int k = 2; k <= max_d; ++k) { r_est *= q_hi; e_est += r_est; best_est = std::max(best_est, e_est / (S.cost(k + 1) + dt0 + (k - 1) * S.mtp_step_ms)); }
++        const bool probe_bin = (S.mp[0][b0].dr < 2.0) || (!S.fresh(2) && run_cur >= 0.45);
++        if ((look_rate > best_est) || (best_est <= 1.0 / (c1 + dt0) && !probe_bin)) return;
++    }
++    chain.push_back(pick_step(pr1));
++    probs.push_back(pr1.prob);
+ 
+     for (int d = 1; d < max_d; ++d) {
+-        if (chain.back() == EOS || probs.back() < m.dcut) break;
++        if (chain.back() == EOS) break;
++        if (!sample_q && probs.back() < m.dcut) break;
++        if (sample_q && run_cur < (double)m.dcut) break;
+         // Exact renewal-reward gate: include already-spent draft time in both denominators so we don't
+         // under-draft when marginal verify + step cost is small relative to total cycle time.
+         const double spent_ms = 1e3 * (now_s() - t_chain0);
+@@ -522,12 +540,18 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
+         if (r_next <= r_cur && !probe_sz) break;
+         const double ts = now_s();
+         const int prev_tok = chain.back();
+-        const ncx::MtpProxyResult pr = e.mtp_draft_step(&prev_tok, m.mpos + (d - 1), d + 1);
++        const ncx::MtpProxyResult pr = e.mtp_draft_step(&prev_tok, m.mpos + (d - 1), d + 1, sample_q);
+         S.mtp_step_ms = 0.8 * S.mtp_step_ms + 0.2 * (1e3 * (now_s() - ts));
+-        chain.push_back(pr.tok);
+-        probs.push_back(pr.prob);
+         const int bd = Spec2::prob_bin(pr.prob);
+-        run_cur *= S.mp_q(d, bd);
++        const double run_next = run_cur * S.mp_q(d, bd);
++        if (sample_q) {
++            // Depth-d causal gate BEFORE drawing d_d ~ q_d (depends only on committed d_<d and pre-sample pr.prob).
++            const double sa = 1e3 * (now_s() - t_chain0);
++            if ((E_cur + run_next) / (S.cost(d + 2) + sa) <= E_cur / (S.cost(d + 1) + sa) && !(!S.fresh(d + 2) && run_next >= 0.45)) break;
++        }
++        chain.push_back(pick_step(pr));
++        probs.push_back(pr.prob);
++        run_cur = run_next;
+         E_cur += run_cur;
+     }
+ }
+@@ -536,7 +560,9 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
+ // `budget` = how many tokens may still be emitted. stop = an EOS was emitted.
+ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop,
+                        const std::function<int(int)>& sampler = nullptr,
+-                       const std::function<void(int)>& prepare_sampler = nullptr) {
++                       const std::function<void(int)>& prepare_sampler = nullptr,
++                       const ncx::SpecDraftCfg* dcfg = nullptr,
++                       const std::function<bool(int, int, const ncx::DraftDist&, int&)>& lc_verify = nullptr) {
+     Engine& e = S.e;
+     Engine::Mtp& m = e.mtp;
+     const int EOS = 2;
+@@ -554,14 +580,24 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
+     if (can_draft) c_pred = S.cand_pred(plain_rate);
+     if (can_draft && c_pred.src < 0) c_look = S.cand_look(plain_rate);
+     std::vector<int> chain;
++    std::vector<ncx::DraftDist> chain_q;
+     int src = -1, bin = 0;
+     S.last_mtp_len = 0;
+     bool mtp_cell_done = false;
+     // Only bypass MTP launch for lookup when lookup has a strong, multi-token match (or MTP is unavailable);
+-    // otherwise evaluate MTP and pick whichever source delivers higher expected tokens/ms.
++    // in LC mode, also bypass MTP before launching if lookup already beats the best possible MTP chain rate.
++    double max_mtp_rate = 1e9;
++    if (have_mtp && dcfg && dcfg->sample_q) {
++        const int md = std::max(1, std::min({e.acfg.mtp_max_depth, S.cfg.max_t - 1, budget - 1, 7}));
++        double e_hi = 1.0, r_hi = 1.0, q0_hi = 0.0;
++        for (int b = 0; b < Spec2::P_BINS; ++b) q0_hi = std::max(q0_hi, S.mp_q(0, b));
++        max_mtp_rate = 0.0;
++        for (int k = 1; k <= md; ++k) { r_hi *= (k == 1) ? q0_hi : S.best_chain_q(); e_hi += r_hi; max_mtp_rate = std::max(max_mtp_rate, e_hi / (S.cost(k + 1) + S.mtp_draft_ms)); }
++    }
+     const bool look_strong = (c_look.src >= 0) &&
+                              (!have_mtp || (c_look.match_len >= 6 && (int)c_look.toks.size() >= 3 && c_look.rate >= plain_rate * 1.45)
+-                                        || (c_look.match_len >= 8 && (int)c_look.toks.size() >= 4));
++                                        || (c_look.match_len >= 8 && (int)c_look.toks.size() >= 4)
++                                        || (dcfg && dcfg->sample_q && c_look.rate > max_mtp_rate));
+     if (c_pred.src >= 0) {
+         chain = c_pred.toks;
+         src = c_pred.src;
+@@ -576,8 +612,10 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
+             S.since_mtp = 0;
+             std::vector<int> ch;
+             std::vector<float> pr;
++            std::vector<ncx::DraftDist> ch_q;
++            const double look_rate = (c_look.src >= 0 && c_look.rate > plain_rate * (1.0 + S.cfg.margin)) ? c_look.rate : 0.0;
+             const double t0 = now_s();
+-            mtp_chain(S, y_cur, budget, ch, pr);
++            mtp_chain(S, y_cur, budget, ch, pr, dcfg, (dcfg && dcfg->sample_q) ? &ch_q : nullptr, look_rate);
+             const double dt = 1e3 * (now_s() - t0);
+             S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;
+             mtp_cell_done = true;
+@@ -601,11 +639,28 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
+                     }
+                 }
+             }
++            bool lc_done = false;
++            if (dcfg && dcfg->sample_q) {
++                // Causal LC: MTP prefix [0..mtp_len) was gated pre-sample; cost-gate deterministic suffix tail [mtp_len..ch.size()).
++                if (!ch.empty()) {
++                    double e_p = 1.0, r_p = 1.0;
++                    for (int idx = 0; idx < mtp_len && idx < 8; ++idx) { S.last_b[idx] = Spec2::prob_bin(pr[(size_t)idx]); r_p *= S.mp_q(idx, S.last_b[idx]); e_p += r_p; }
++                    const int k_keep = ((int)ch.size() > mtp_len)
++                        ? ncx::trim_suffix_tail_causal(mtp_len, pr.data(), (int)ch.size(), S.cfg.max_t - 1, e_p, r_p, dt, [&](int rows) { return S.cost(rows); })
++                        : mtp_len;
++                    chain.assign(ch.begin(), ch.begin() + k_keep); chain_q = std::move(ch_q); src = 2; S.last_mtp_len = mtp_len;
++                } else if (look_rate > 0.0) {
++                    chain = c_look.toks; src = c_look.src; bin = c_look.bin;
++                } else if (S.st.used[2] == 0 || S.st.plain % 4 == 0) {
++                    S.mtp_rate_ratio = 0.9 * S.mtp_rate_ratio + 0.1 * (c1 / (c1 + dt));
++                }
++                lc_done = true;
++            }
+             // Pick k_best maximizing total cycle rate E / (cost(k + 1) + dt) including already-spent draft time dt.
+             const double plain_with_dt = 1.0 / (c1 + dt);
+             double E = 1.0, run = 1.0, best = 0;
+             int k_best = 0;
+-            for (int k = 1; k <= (int)ch.size() && k <= S.cfg.max_t - 1; ++k) {
++            for (int k = 1; !lc_done && k <= (int)ch.size() && k <= S.cfg.max_t - 1; ++k) {
+                 const int idx = k - 1;
+                 double qk = 0.0;
+                 if (idx < mtp_len) {
+@@ -628,7 +683,8 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
+                 }
+                 if (jprob >= 0.55) ++k_best;
+             }
+-            if (c_look.src >= 0 && c_look.rate > best && c_look.rate > plain_rate * (1.0 + S.cfg.margin)) {
++            if (lc_done) {}
++            else if (c_look.src >= 0 && c_look.rate > best && c_look.rate > plain_rate * (1.0 + S.cfg.margin)) {
+                 chain = c_look.toks;
+                 src = c_look.src;
+                 bin = c_look.bin;
+@@ -655,6 +711,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
+     }
+     S.st.t_draft += now_s() - td0;
+     if ((int)chain.size() > budget - 1) chain.resize((size_t)std::max(0, budget - 1));  // no draft past the last token we may emit
++    if (chain_q.size() > chain.size()) chain_q.resize(chain.size());
+     const int K = (int)chain.size();
+     // verify window [y_cur, chain...]
+     const double tv0 = now_s();
+@@ -679,16 +736,32 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
+         e.record_hist = false;
+         e.logits(0, K + 1);
+         if (sampler) {
+-            // P20: batch-filter all K+1 verify rows on GPU in ONE pass + ONE sync (zero RNG change), then sample sequentially.
++            // P20: batch-filter all K+1 verify rows on GPU in ONE pass + ONE sync (zero RNG change), then verify sequentially.
+             if (prepare_sampler) prepare_sampler(K + 1);
+-            // Target Direct Sample Match: evaluate one target sample per verified row in sequence and stop at the
+-            // first mismatch or EOS so RNG consumption and emitted tokens match plain decode identically.
+-            for (int r = 0; r <= K; ++r) {
+-                am[r] = sampler(r);
+-                if (r < K && am[r] == chain[(size_t)r] && chain[(size_t)r] != EOS) {
+-                    ++n_acc;
+-                } else {
+-                    break;
++            if (lc_verify) {
++                // Lossless Leviathan-Chen rejection sampling (NCX_SPEC_SAMPLED=2): accept d with min(1, p(d)/q(d)),
++                // resample from full-support norm(max(0, p - q)) on first rejection, or sample bonus from p_K.
++                static const ncx::DraftDist kOneHotQ{};
++                bool all_acc = true;
++                for (int r = 0; r < K; ++r) {
++                    const ncx::DraftDist& qr = ((size_t)r < chain_q.size()) ? chain_q[(size_t)r] : kOneHotQ;
++                    int out_tok = 0;
++                    const bool acc = lc_verify(r, chain[(size_t)r], qr, out_tok);
++                    am[r] = out_tok;
++                    if (acc && chain[(size_t)r] != EOS) ++n_acc;
++                    else { all_acc = false; break; }
++                }
++                if (all_acc) am[K] = sampler(K);
++            } else {
++                // Target Direct Sample Match (NCX_SPEC_SAMPLED=1): evaluate one target sample per verified row in sequence and stop at the
++                // first mismatch or EOS so RNG consumption and emitted tokens match plain decode identically.
++                for (int r = 0; r <= K; ++r) {
++                    am[r] = sampler(r);
++                    if (r < K && am[r] == chain[(size_t)r] && chain[(size_t)r] != EOS) {
++                        ++n_acc;
++                    } else {
++                        break;
++                    }
+                 }
+             }
+         } else {
+diff --git a/engine/src/nemochonk/ncx/ncx_spec_sample.hpp b/engine/src/nemochonk/ncx/ncx_spec_sample.hpp
+new file mode 100644
+index 0000000..57281b0
+--- /dev/null
++++ b/engine/src/nemochonk/ncx/ncx_spec_sample.hpp
+@@ -0,0 +1,150 @@
++// engine/src/nemochonk/ncx/ncx_spec_sample.hpp - Target distribution builder & lossless Leviathan-Chen rejection sampling (NCX_SPEC_SAMPLED=2).
++#pragma once
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <random>
++#include <vector>
++
++namespace ncx {
++
++struct TargetDist {
++    static constexpr int MAX_N = 512;
++    int32_t ids[MAX_N];
++    double probs[MAX_N];
++    int n = 0;
++    double tot = 0.0;  // sum of probs[0..n-1] (0.0 => degenerate argmax fallback)
++};
++
++// Filtered draft proposal q(x) over top-64 exact lm_head logits; n == 0 means 1-hot q(draft_tok) = 1.0.
++struct DraftDist {
++    static constexpr int MAX_N = 64;
++    int32_t ids[MAX_N];
++    double probs[MAX_N];
++    int n = 0;
++    double prob_of(int32_t tok, int32_t draft_tok) const {
++        if (n <= 0) return (tok == draft_tok) ? 1.0 : 0.0;
++        for (int i = 0; i < n; ++i) if (ids[i] == tok) return probs[i];
++        return 0.0;
++    }
++};
++
++struct SpecDraftCfg {
++    static constexpr float DEFAULT_TEMP_SCALE = 0.50f;  // sharpen 1-layer DMTP-5 proposal vs 40-layer target
++    bool sample_q = false;
++    float temp = 0.f, top_p = 1.f, min_p = 0.f, draft_temp_scale = DEFAULT_TEMP_SCALE;
++    int top_k = 0;
++    std::mt19937_64* draft_rng = nullptr;
++};
++
++// Shared softmax + min_p + top_p filter over pre-sorted (out.ids[0..n-1], logits[0..n-1]); matches stock ncx_sample*.
++inline void finalize_target_dist(TargetDist& out, const float* logits, int n, float temp, float top_p, float min_p, bool clamp_keep1) {
++    if (n <= 0) { out.n = 0; out.tot = 0.0; return; }
++    auto fb = [&]() { out.probs[0] = 1.0; out.n = 1; out.tot = 0.0; };
++    if (!(temp > 0.f)) { fb(); return; }
++    const double mx = logits[0]; double sum = 0.0, tot = 0.0;
++    for (int i = 0; i < n; ++i) { out.probs[i] = std::exp((logits[i] - mx) / temp); sum += out.probs[i]; }
++    if (!(sum > 0.0) || !std::isfinite(sum)) { fb(); return; }
++    for (int i = 0; i < n; ++i) out.probs[i] /= sum;
++    int keep = n;
++    if (min_p > 0.f) for (int i = 0; i < n; ++i) if (out.probs[i] < (double)min_p * out.probs[0]) { keep = i; break; }
++    if (clamp_keep1 && keep < 1) keep = 1;
++    if (top_p < 1.0f) { double c = 0.0; for (int i = 0; i < keep; ++i) { c += out.probs[i]; if (c >= (double)top_p) { keep = i + 1; break; } } }
++    for (int i = 0; i < keep; ++i) tot += out.probs[i];
++    if (!(tot > 0.0) || !std::isfinite(tot)) { fb(); return; }
++    out.n = keep; out.tot = tot;
++}
++
++template <class CandT>
++inline void build_target_dist_cands(CandT* cands, int cnt, float temp, float top_p, float min_p, int top_k, TargetDist& out) {
++    out.n = 0; out.tot = 0.0; if (cnt <= 0) return;
++    const int n_sort = std::min(cnt, (top_k > 0 ? std::min(TargetDist::MAX_N, top_k) : TargetDist::MAX_N));
++    auto cmp = [](const CandT& a, const CandT& b) { return a.val > b.val || (a.val == b.val && a.id < b.id); };
++    if (cnt > n_sort) std::partial_sort(cands, cands + n_sort, cands + cnt, cmp); else std::sort(cands, cands + cnt, cmp);
++    float lg[TargetDist::MAX_N]; for (int i = 0; i < n_sort; ++i) { out.ids[i] = cands[i].id; lg[i] = cands[i].val; }
++    finalize_target_dist(out, lg, n_sort, temp, top_p, min_p, true);
++}
++
++inline void build_target_dist_full(const float* row, size_t vocab, float temp, float top_p, float min_p, int top_k, TargetDist& out) {
++    out.n = 0; out.tot = 0.0; const int NC = std::min<int>(TargetDist::MAX_N, (int)vocab); if (NC <= 0) return;
++    auto safe_lg = [&](int id) -> float { const float v = row[(size_t)id]; return std::isfinite(v) ? v : -1e30f; };
++    std::vector<int> idx(vocab); for (size_t i = 0; i < vocab; ++i) idx[i] = (int)i;
++    std::partial_sort(idx.begin(), idx.begin() + NC, idx.end(), [&](int a, int b) { return safe_lg(a) > safe_lg(b); });
++    const int n = (top_k > 0) ? std::min(NC, top_k) : NC;
++    float lg[TargetDist::MAX_N]; for (int i = 0; i < n; ++i) { out.ids[i] = idx[(size_t)i]; lg[i] = safe_lg(idx[(size_t)i]); }
++    finalize_target_dist(out, lg, n, temp, top_p, min_p, false);
++}
++
++inline int sample_target_dist(const TargetDist& d, std::mt19937_64& rng) {
++    if (d.n <= 0) return 0;
++    if (!(d.tot > 0.0) || !std::isfinite(d.tot)) return d.ids[0];
++    const double r = std::uniform_real_distribution<double>(0.0, d.tot)(rng); double c = 0.0;
++    for (int i = 0; i < d.n; ++i) { c += d.probs[i]; if (r <= c) return d.ids[i]; }
++    return d.ids[0];
++}
++
++inline void normalize_target_dist(TargetDist& d) {
++    if (d.n <= 0) return;
++    if (!(d.tot > 0.0) || !std::isfinite(d.tot)) { d.probs[0] = 1.0; d.n = 1; d.tot = 1.0; return; }
++    double s = 0.0; for (int i = 0; i < d.n; ++i) { d.probs[i] /= d.tot; s += d.probs[i]; }
++    if (s > 0.0 && std::isfinite(s)) { for (int i = 0; i < d.n; ++i) d.probs[i] /= s; d.tot = 1.0; }
++    else { d.probs[0] = 1.0; d.n = 1; d.tot = 1.0; }
++}
++
++// Build sharpened draft proposal q_beta(x) ~ exp(z / (temp * temp_scale)) from top-64 logits and draw d ~ q_beta.
++inline int sample_draft_from_cands(const int32_t* tok, const float* logit, int cnt, int fallback_tok,
++                                   float temp, float top_p, float min_p, int top_k, DraftDist& q_out,
++                                   std::mt19937_64& draft_rng, float temp_scale = SpecDraftCfg::DEFAULT_TEMP_SCALE) {
++    struct LocalCand { int32_t id; float val; } cands[DraftDist::MAX_N]; int valid = 0;
++    for (int i = 0, lim = std::min(cnt, DraftDist::MAX_N); i < lim; ++i) {
++        const int32_t id = tok[i]; const float v = logit[i]; if (id < 0 || !std::isfinite(v)) continue;
++        bool dup = false;
++        for (int j = 0; j < valid; ++j) if (cands[j].id == id) { if (v > cands[j].val) cands[j].val = v; dup = true; break; }
++        if (!dup) cands[valid++] = {id, v};
++    }
++    const float draft_temp = temp * ((temp_scale > 0.f && std::isfinite(temp_scale)) ? temp_scale : 1.0f);
++    if (valid <= 0 || !(draft_temp > 0.f)) { q_out.ids[0] = fallback_tok; q_out.probs[0] = 1.0; q_out.n = 1; return fallback_tok; }
++    TargetDist td; build_target_dist_cands(cands, valid, draft_temp, top_p, min_p, top_k, td); normalize_target_dist(td);
++    q_out.n = std::min(td.n, DraftDist::MAX_N);
++    for (int i = 0; i < q_out.n; ++i) { q_out.ids[i] = td.ids[i]; q_out.probs[i] = td.probs[i]; }
++    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(draft_rng); double c = 0.0;
++    for (int i = 0; i < q_out.n; ++i) { c += q_out.probs[i]; if (u < c) return q_out.ids[i]; }
++    return q_out.ids[q_out.n - 1];
++}
++
++// Cost-gate deterministic suffix tail [mtp_len..total_len) without touching causal MTP prefix [0..mtp_len).
++template <class CostFn>
++inline int trim_suffix_tail_causal(int mtp_len, const float* probs, int total_len, int max_k,
++                                   double prefix_E, double prefix_run, double dt_ms, CostFn&& cost_fn) {
++    int best_k = mtp_len;
++    double best_r = prefix_E / (cost_fn(mtp_len + 1) + dt_ms), E = prefix_E, run = prefix_run;
++    for (int k = mtp_len + 1; k <= total_len && k <= max_k; ++k) {
++        run *= (double)probs[k - 1]; E += run;
++        const double r = E / (cost_fn(k + 1) + dt_ms);
++        if (r > best_r) { best_r = r; best_k = k; }
++    }
++    return best_k;
++}
++
++// Exact Leviathan-Chen rejection over FULL normalized p_norm: accept w.p. min(1, p(d)/q(d)), else sample norm(max(0, p - q)).
++inline bool lc_verify_step(const TargetDist& p_norm, const DraftDist& q, int32_t draft_tok,
++                           std::mt19937_64& rng, int32_t& out_tok) {
++    if (p_norm.n <= 0) { out_tok = draft_tok; return false; }
++    double p_d = 0.0;
++    for (int i = 0; i < p_norm.n; ++i) if (p_norm.ids[i] == draft_tok) { p_d = p_norm.probs[i]; break; }
++    const double q_d = q.prob_of(draft_tok, draft_tok);
++    if (p_d > 0.0 && (q_d <= 0.0 || p_d >= q_d || std::uniform_real_distribution<double>(0.0, 1.0)(rng) * q_d < p_d)) {
++        out_tok = draft_tok; return true;
++    }
++    double res[TargetDist::MAX_N], Z = 0.0;
++    for (int i = 0; i < p_norm.n; ++i) { const double df = p_norm.probs[i] - q.prob_of(p_norm.ids[i], draft_tok); res[i] = (df > 0.0) ? df : 0.0; Z += res[i]; }
++    if (!(Z > 0.0) || !std::isfinite(Z)) { out_tok = sample_target_dist(p_norm, rng); return false; }
++    const double u_res = std::uniform_real_distribution<double>(0.0, Z)(rng);
++    double c = 0.0; int last_pos = -1;
++    for (int i = 0; i < p_norm.n; ++i) if (res[i] > 0.0) { last_pos = i; c += res[i]; if (u_res < c) { out_tok = p_norm.ids[i]; return false; } }
++    out_tok = (last_pos >= 0) ? p_norm.ids[last_pos] : p_norm.ids[0];
++    return false;
++}
++
++}  // namespace ncx
+-- 
+2.56.1.windows.2
+

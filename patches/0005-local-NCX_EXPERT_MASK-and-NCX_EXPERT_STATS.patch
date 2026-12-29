@@ -1,0 +1,148 @@
+From 4502f78ca5ff6a0a616e47356920b32953c912af Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Tue, 29 Dec 2026 03:35:59 +0100
+Subject: [PATCH 05/17] local: NCX_EXPERT_MASK and NCX_EXPERT_STATS
+
+---
+ engine/src/nemochonk/ncx/ncx_kernels.hpp     |  2 ++
+ engine/src/nemochonk/ncx/ncx_main.cu         | 21 ++++++++++++++++++++
+ engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh | 13 ++++++++++++
+ engine/src/nemochonk/ncx/ncx_serve.inc       | 11 ++++++++++
+ 4 files changed, 47 insertions(+)
+
+diff --git a/engine/src/nemochonk/ncx/ncx_kernels.hpp b/engine/src/nemochonk/ncx/ncx_kernels.hpp
+index 287fef9..8ce61c4 100644
+--- a/engine/src/nemochonk/ncx/ncx_kernels.hpp
++++ b/engine/src/nemochonk/ncx/ncx_kernels.hpp
+@@ -217,6 +217,8 @@ struct MtpLmHeadView {
+     const uint32_t* su = nullptr; // S4_K / S3_K
+     const __nv_bfloat16* bf = nullptr; // BF16
+ };
++// local: count routed experts, out = [E uses | E summed weights in 1/1024]
++void launch_expert_stats(const int32_t* ids, const float* wts, int n, int E, uint32_t* out, cudaStream_t st);
+ void launch_mtp_router_topk(const float* router_logits, const float* router_biases, const uint8_t* res_mask,
+                             int32_t* topk_ids, float* topk_wts, int T, int E, int K, float routed_scale,
+                             int router_mode, cudaStream_t st);
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index 0d50d5f..797a03d 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -338,6 +338,7 @@ struct Layer {
+     bf16* sc_norm = nullptr;
+     bf16* gate = nullptr;
+     float* router_bias = nullptr;
++    uint32_t* xstat = nullptr;  // local: [2 * NEXP] uses and summed weight (1/1024) per expert, NCX_EXPERT_STATS=file
+     bf16 *down = nullptr, *up = nullptr, *latent_norm = nullptr;
+     QLin down_q, up_q;
+     QLin sh_w1, sh_w2;
+@@ -1969,6 +1970,22 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
+                 l.sc_norm = up_bf16(p + "shortcut_moe_pre_norm.weight", 1, H);
+                 l.gate = up_bf16(p + "gate.weight", NEXP, H);
+                 l.router_bias = up_f32(p + "router_biases", NEXP);
++                if (const char* mask = std::getenv("NCX_EXPERT_MASK")) {  // local: text file with "slot expert" lines, those experts are never routed to
++                    std::vector<float> bias(NEXP);
++                    CK(cudaMemcpy(bias.data(), l.router_bias, (size_t)NEXP * 4, cudaMemcpyDeviceToHost));
++                    int slot = 0, expert = 0, off = 0;
++                    std::FILE* f = std::fopen(mask, "r");
++                    if (!f) { std::fprintf(stderr, "NCX_EXPERT_MASK: cannot open %s\n", mask); std::exit(1); }
++                    while (std::fscanf(f, "%d %d", &slot, &expert) == 2)
++                        if (slot == l.moe_slot && expert >= 0 && expert < NEXP) { bias[(size_t)expert] = -1e9f; ++off; }
++                    std::fclose(f);
++                    CK(cudaMemcpy(l.router_bias, bias.data(), (size_t)NEXP * 4, cudaMemcpyHostToDevice));
++                    std::fprintf(stderr, "expert mask: slot %d, %d experts off\n", l.moe_slot, off);
++                }
++                if (std::getenv("NCX_EXPERT_STATS")) {
++                    l.xstat = dalloc<uint32_t>(2 * NEXP);
++                    CK(cudaMemset(l.xstat, 0, (size_t)2 * NEXP * 4));
++                }
+ #if defined(STRATA_USE_HIP)
+                 static const bool latent_q8 = !std::getenv("NCX_LATENT_Q8") || std::atoi(std::getenv("NCX_LATENT_Q8")) != 0;
+                 if (pack.is_gguf && latent_q8) {
+@@ -3961,6 +3978,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
+             nc_wide_read_rmsnorm(d_streams, l.sc_read, l.sc_norm, d_shortcut, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
+             nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, Tc, NEXP, H, st);
+             nc_moe_router_topk(d_router, l.router_bias, d_lm_ids + (size_t)off * TOPK, d_lm_wts + (size_t)off * TOPK, Tc, NEXP, TOPK, ROUTED_SCALE, true, st);
++            if (l.xstat) ncx::launch_expert_stats(d_lm_ids + (size_t)off * TOPK, d_lm_wts + (size_t)off * TOPK, Tc * TOPK, NEXP, l.xstat, st);
+             if (l.down_q.is_iq()) qlin(l.down_q, d_shortcut, Tc, d_lm_latent + (size_t)off * LAT);
+             else nc_bf16_linear(cb, d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H, st);
+             if (l.mixer) {
+@@ -5265,6 +5283,7 @@ void Engine::forward(const int* ids, int T) {
+                     }
+                 }
+                 nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
++                if (l.xstat) ncx::launch_expert_stats(d_topk_ids, d_topk_wts, T * TOPK, NEXP, l.xstat, st);
+             } else {
+             if (use_wstep) {
+                 if (l.mixer != 0) {
+@@ -5301,6 +5320,7 @@ void Engine::forward(const int* ids, int T) {
+             if (!(dbgp & 16)) {
+             bf16_linear(d_shortcut, l.gate, d_router, T, NEXP, H);
+             nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
++            if (l.xstat) ncx::launch_expert_stats(d_topk_ids, d_topk_wts, T * TOPK, NEXP, l.xstat, st);
+             }
+             }
+             pmark("moe_router");
+@@ -5478,6 +5498,7 @@ void Engine::forward(const int* ids, int T) {
+                 }
+                 bf16_linear(d_shortcut, dl.gate, d_router, T, NEXP, H);
+                 nc_moe_router_topk(d_router, dl.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
++                if (dl.xstat) ncx::launch_expert_stats(d_topk_ids, d_topk_wts, T * TOPK, NEXP, dl.xstat, st);
+                 if (dl.down_q.is_iq()) qlin(dl.down_q, d_shortcut, T, d_latent);
+                 else bf16_linear(d_shortcut, dl.down, d_latent, T, LAT, H);
+                 static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;
+diff --git a/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh b/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh
+index 1696283..1dbfd3b 100644
+--- a/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh
++++ b/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh
+@@ -11,6 +11,15 @@
+ // ------------------------------------------------------------------------------------------------
+ // 1. Resident-masked top-K router for MTP (E = 512, K <= 10)
+ // ------------------------------------------------------------------------------------------------
++__global__ void __launch_bounds__(256) k_expert_stats(const int32_t* ids, const float* wts, int n, int E, uint32_t* out) {
++    for (int i = (int)threadIdx.x; i < n; i += 256) {
++        const int e = ids[i];
++        if (e < 0 || e >= E) continue;
++        atomicAdd(&out[e], 1u);
++        atomicAdd(&out[E + e], (uint32_t)(wts[i] * 1024.f));
++    }
++}
++
+ __global__ void __launch_bounds__(256) k_mtp_router_topk(
+     const float* __restrict__ router_logits,
+     const float* __restrict__ router_biases,
+@@ -100,6 +109,10 @@ __global__ void __launch_bounds__(256) k_mtp_router_topk(
+     }
+ }
+ 
++void launch_expert_stats(const int32_t* ids, const float* wts, int n, int E, uint32_t* out, cudaStream_t st) {
++    k_expert_stats<<<1, 256, 0, st>>>(ids, wts, n, E, out);
++}
++
+ void launch_mtp_router_topk(const float* router_logits, const float* router_biases, const uint8_t* res_mask,
+                             int32_t* topk_ids, float* topk_wts, int T, int E, int K, float routed_scale,
+                             int router_mode, cudaStream_t st) {
+diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/ncx_serve.inc
+index 3b63307..c1ed304 100644
+--- a/engine/src/nemochonk/ncx/ncx_serve.inc
++++ b/engine/src/nemochonk/ncx/ncx_serve.inc
+@@ -1257,6 +1257,17 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         // `predict=` ids and how many of them the target accepted; history-lookup drafts are counted on stderr)
+         std::printf("DONE %d %d %.2f %.2f %s %llu %llu %d %llu %llu %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, mtp_accepted, mtp_drafted, reused,
+                     (unsigned long long)(e.tier.hits - h0), (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0), pred_drafted, pred_accepted);
++        if (const char* sf = std::getenv("NCX_EXPERT_STATS")) {  // local: "slot expert uses weight" for all experts since the start
++            if (std::FILE* f = std::fopen(sf, "w")) {
++                std::vector<uint32_t> u((size_t)2 * NEXP);
++                for (auto& l : e.L) {
++                    if (!l.xstat) continue;
++                    CK(cudaMemcpy(u.data(), l.xstat, u.size() * 4, cudaMemcpyDeviceToHost));
++                    for (int i = 0; i < NEXP; ++i) std::fprintf(f, "%d %d %u %u\n", l.moe_slot, i, u[(size_t)i], u[(size_t)(NEXP + i)]);
++                }
++                std::fclose(f);
++            }
++        }
+         if (mtp_drafted || mtp_used)
+             std::fprintf(stderr, "[ncx] MTP_STATS used=%llu accepted=%llu drafted=%llu cycles=%llu emitted=%llu\n",
+                          mtp_used, mtp_accepted, mtp_drafted, mtp_cycles, mtp_emitted);
+-- 
+2.56.1.windows.2
+

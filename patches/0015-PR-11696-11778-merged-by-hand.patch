@@ -1,0 +1,67 @@
+From 874d331738fed730a24ba3884ff6091d862add80 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Tue, 29 Dec 2026 03:54:03 +0100
+Subject: [PATCH 15/17] PR #11696 + #11778 merged by hand
+
+---
+ engine/src/nemochonk/ncx/ncx_spec2.inc | 16 +++++++++++-----
+ 1 file changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/engine/src/nemochonk/ncx/ncx_spec2.inc b/engine/src/nemochonk/ncx/ncx_spec2.inc
+index bdc3287..5d900e1 100644
+--- a/engine/src/nemochonk/ncx/ncx_spec2.inc
++++ b/engine/src/nemochonk/ncx/ncx_spec2.inc
+@@ -225,6 +225,11 @@ struct Spec2 {
+     int cn[9] = {0};
+     char seen[9] = {0};
+     int64_t last[9] = {0}, tick = 0;
++    // #11778: remove wall-clock jitter from window selection
++    const bool stable_spec = [] {
++        const char* flag = std::getenv("NCX_STABLE_SPEC");
++        return flag && std::atoi(flag) != 0;
++    }();
+     double mtp_draft_ms = 0.25;
+     double mtp_step_ms = 0.20;
+     // acceptance estimates: per source and bin = (accepted + prior*n0) / (drafted + n0)
+@@ -533,7 +538,7 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
+         if (sample_q && run_cur < (double)m.dcut) break;
+         // Exact renewal-reward gate: include already-spent draft time in both denominators so we don't
+         // under-draft when marginal verify + step cost is small relative to total cycle time.
+-        const double spent_ms = 1e3 * (now_s() - t_chain0);
++        const double spent_ms = S.stable_spec ? d * S.mtp_step_ms : 1e3 * (now_s() - t_chain0);
+         const double r_cur = E_cur / (S.cost(d + 1) + spent_ms);
+         const double r_next = (E_cur + run_cur * q_hi) / (S.cost(d + 2) + spent_ms + S.mtp_step_ms);
+         const bool probe_sz = !S.fresh(d + 2) && (run_cur >= 0.45);
+@@ -541,7 +546,8 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
+         const double ts = now_s();
+         const int prev_tok = chain.back();
+         const ncx::MtpProxyResult pr = e.mtp_draft_step(&prev_tok, m.mpos + (d - 1), d + 1, sample_q);
+-        S.mtp_step_ms = 0.8 * S.mtp_step_ms + 0.2 * (1e3 * (now_s() - ts));
++        const double step_dt = 1e3 * (now_s() - ts);
++        if (!S.stable_spec && step_dt < 10.0) S.mtp_step_ms = 0.8 * S.mtp_step_ms + 0.2 * step_dt;  // #11696: ignore one-time graph-capture spikes
+         const int bd = Spec2::prob_bin(pr.prob);
+         const double run_next = run_cur * S.mp_q(d, bd);
+         if (sample_q) {
+@@ -616,8 +622,8 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
+             const double look_rate = (c_look.src >= 0 && c_look.rate > plain_rate * (1.0 + S.cfg.margin)) ? c_look.rate : 0.0;
+             const double t0 = now_s();
+             mtp_chain(S, y_cur, budget, ch, pr, dcfg, (dcfg && dcfg->sample_q) ? &ch_q : nullptr, look_rate);
+-            const double dt = 1e3 * (now_s() - t0);
+-            S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;
++            const double dt = S.stable_spec ? ch.size() * S.mtp_step_ms : 1e3 * (now_s() - t0);
++            if (dt < 15.0) S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;
+             mtp_cell_done = true;
+             const int mtp_len = (int)ch.size();
+             // Free suffix tail extension: if the MTP chain is confident and re-enters prompt/history text,
+@@ -775,7 +781,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
+     if (n_acc > budget - 1) n_acc = std::max(0, budget - 1);
+     if (K > 0) ncx::launch_gdp_commit(m.d_gdp_commit, m.n_gdp_commit, n_acc + 1, GDP_HEADS, -1e30f, e.st);
+     e.pos = pos0 + n_acc + 1;  // the window advanced pos by K + 1: back to "after y_cur + the accepted drafts"
+-    const double ms = 1e3 * (now_s() - tv0);
++    const double ms = S.stable_spec ? 7.5 * (1.0 + K * S.cfg.rho0) : 1e3 * (now_s() - tv0);
+     S.st.t_verify += now_s() - tv0;
+     S.measured(K + 1, ms);
+     // emit: accepted drafts, then the bonus
+-- 
+2.56.1.windows.2
+
