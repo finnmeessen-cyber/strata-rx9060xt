@@ -16,9 +16,15 @@ Measured on one PC on 2026-12-29: RX 9060 XT 16 GB (gfx1200), Ryzen 7 5800X, 48 
 | Lowest free RAM during the runs | 5.0-5.6 GiB | 8.8-10.0 GiB |
 | Peak VRAM, whole adapter | 14419 MiB | 14470 MiB, once 14634 |
 
+> **Warning (2026-12-30): the shipped mask is for English, German and code only.** We counted no other languages when we made it, and it hurts them clearly.
+> KL divergence from the unmasked model per word (0 = the same model, German destroyed by an early mask = 1.06):
+> code 0.03, tool calls 0.02, German 0.05, maths 0.05, **knowledge questions 0.24, French/Spanish/Italian/Polish/Turkish/Japanese 0.73, Catalan and Galician 1.19**.
+> For other languages leave out `NCX_EXPERT_MASK`. Copy windows work without it, but the RAM saving is gone.
+> Two broader masks (13 % and 9 % off) removed most of that damage but solved only 62 and 64 of our 87 hard tasks, so we do not ship them.
+
 How to read this:
 - 70 against 72 is **within the noise**. The claim is "not measurably worse", not "smarter". The tasks are our own, mostly code.
-- German text was compared blind on 8 texts: 3 better, 3 worse, 2 equal. **Other languages were not tested.** Knowledge questions were not tested separately.
+- German text was compared blind on 8 texts: 3 better, 3 worse, 2 equal. **Other languages are damaged by the shipped mask, see the warning above.**
 - Edit speed: 170-229 tok/s in the first test, 131-216 in the repeat with a build made exactly as described below, all files exact. The speed depends on how much of the answer repeats the request.
 
 ## What is in it
@@ -65,12 +71,12 @@ We started with at least 29.5 GiB of free RAM; the engine used up to 27.1 GiB.
 
 ## Make your own mask
 
-The shipped mask fits code, German, general questions and tool calls. If you use it for something else, count first:
+The shipped mask fits code, German and tool calls. If you use it for something else, count first:
 
 1. Run your typical requests with `NCX_EXPERT_STATS=C:/my-counts.txt` and without a mask.
 2. `python masks/make_mask.py` with that file, see the text at the top of the script.
 
-**Count every kind of use.** Our first mask came from code and logic only and dropped 44 %. It still solved 31 of 42 hard tasks (official engine: 32),
+**Count every kind of use, each language on its own, and also long answers with thinking.** Our first mask came from code and logic only and dropped 44 %. It still solved 31 of 42 hard tasks (official engine: 32),
 but its German was destroyed. A coding benchmark alone would have passed it. In our tests, copied files contained errors from 56 % off.
 
 ## Tried without gain
